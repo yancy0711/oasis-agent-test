@@ -26,7 +26,11 @@ function appendStreetView(root: HTMLElement, longitude: number, latitude: number
   panel.className = "map-popup__streetview";
   const status = document.createElement("p");
   status.className = "map-popup__streetview-status map-popup__streetview-status--notice";
-  status.textContent = "Checking for nearby street-level imagery...";
+  status.textContent = "Checking for nearby street-level imagery";
+  const dots = document.createElement("span");
+  dots.className = "animated-ellipsis";
+  dots.setAttribute("aria-label", "in progress");
+  status.append(dots);
   panel.append(status);
   root.append(panel);
   void getStreetView(latitude, longitude).then((result) => {
@@ -77,15 +81,23 @@ export function popupContent(
   const route = properties.layer_kind === "planned_route";
   const paretoSite = properties.layer_kind === "pareto_preview_site";
   const selectedSite = properties.layer_kind === "selected_site" || properties.layer_kind === "comparison_site";
+  const candidate = properties.layer_kind === "candidate";
   const heading = document.createElement("strong");
   heading.textContent = String(properties.name ?? (paretoSite ? "Pareto preview site" : route
     ? `Route to ${properties.destination_name ?? properties.destination_id ?? "selected candidate facility"}`
-    : `Census tract ${properties.GEOID ?? ""}`));
+    : properties.layer_kind === "boundary" ? "Study boundary"
+      : candidate ? "Candidate facility" : properties.zone_name ?? `Demand zone ${properties.GEOID ?? ""}`.trim()));
+  const latinName = properties.zone_name_latin ?? properties["name:en"];
+  if (typeof latinName === "string" && latinName.trim()
+    && latinName.trim().toLowerCase() !== heading.textContent.trim().toLowerCase()) {
+    heading.textContent += ` · ${latinName.trim()}`;
+  }
   root.append(heading);
   const rows = paretoSite ? [
     ["Candidate ID", properties.candidate_id], ["Preview alpha", properties.alpha],
     ["Status", "Temporary preview; the current recommendation is unchanged"],
-  ] : selectedSite ? [
+  ] : selectedSite || candidate ? [
+    ["Status", properties.is_hypothetical ? "Hypothetical location; suitability and access unverified" : null],
     ["Comparison", properties.comparison_label], ["Candidate ID", properties.candidate_id],
     ["Facility type", properties.facility_type ?? "Unknown"], ["Mobility", properties.mobility],
     ["Public access", properties.public_access], ["Cooling service", properties.cooling_service],
@@ -107,6 +119,10 @@ export function popupContent(
   ] : [
     ["Population", properties.population], ["Age 65+", properties.elderly_pct == null ? null : `${properties.elderly_pct}%`],
     ["Poverty", properties.poverty_pct == null ? null : `${properties.poverty_pct}%`],
+    ["Low-income HH", properties.low_income_household_pct == null ? null : `${properties.low_income_household_pct}%`],
+    ["GRDI", properties.deprivation_index == null ? null : `${properties.deprivation_index}/100`],
+    ["ERA5-HEAT UTCI", properties.utci_c == null ? null : temperature(properties.utci_c)],
+    ["Landsat LST", properties.lst_exposure_c == null ? null : temperature(properties.lst_exposure_c)],
     ["Population-weighted LST", properties.population_weighted_heat_c == null ? null : temperature(properties.population_weighted_heat_c)],
     ["Tract mean LST", properties.tract_mean_heat_c == null ? null : temperature(properties.tract_mean_heat_c)],
     ["Difference from tract mean", properties.heat_exposure_gap_c == null ? null : temperature(properties.heat_exposure_gap_c)],
@@ -119,7 +135,13 @@ export function popupContent(
     ["Reachability rank", properties.reachability_rank],
     ["Diagnostic marker", properties.is_hardest_reachability ? "Hardest tract in this review" : null],
   ];
-  rows.forEach(([label, value]) => { const row = popupRow(String(label), value); if (row) root.append(row); });
+  const hoverLabels = ["Population", "Age 65+", "Poverty", "Low-income HH", "GRDI", "ERA5-HEAT UTCI", "Landsat LST", "Facility type",
+    "Opening hours", "Duration", "Mode", "Preview alpha"];
+  for (const [label, value] of rows) {
+    if (!includeStreetView && !hoverLabels.includes(String(label))) continue;
+    const row = popupRow(String(label), value);
+    if (row) root.append(row);
+  }
   if (includeStreetView && (selectedSite || paretoSite) && coordinates) {
     appendStreetView(root, coordinates[0], coordinates[1]);
   }

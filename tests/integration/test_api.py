@@ -76,7 +76,8 @@ class FakeService:
                 "display_name": "Phoenix, Maricopa County, Arizona, USA",
                 "place_type": "city", "label": "Phoenix (city)", "query": "Phoenix"}
 
-    def upload_candidates(self, filename: str, content: bytes) -> dict:
+    def upload_candidates(self, filename: str, content: bytes,
+                          coordinate_system: str = "epsg", epsg: int = 4326) -> dict:
         """Return an opaque upload ID while retaining no file."""
         self.calls.append(("upload", filename, content))
         if not filename.endswith(".csv"): raise ValueError("Candidate upload must be a CSV")
@@ -122,13 +123,13 @@ class FakeService:
                 "parent_run_id": run_id, "revision": 1,
                 "reuse": ["travel_matrix"], "recompute": ["optimization"]}
 
-    def plan_point_route(self, run_id: str, longitude: float, latitude: float, mode: str) -> dict:
+    def plan_point_route(self, run_id: str, longitude: float, latitude: float, mode: str, **kwargs) -> dict:
         self.calls.append(("route", run_id, longitude, latitude, mode))
         if run_id != "run-1": raise KeyError("Unknown run")
         return {"type": "FeatureCollection", "features": [],
                 "summary": {"destination_id": "site-1", "duration_minutes": 7.5}}
 
-    def plan_place_route(self, run_id: str, query: str, mode: str) -> dict:
+    def plan_place_route(self, run_id: str, query: str, mode: str, **kwargs) -> dict:
         self.calls.append(("place_route", run_id, query, mode))
         if run_id != "run-1": raise KeyError("Unknown run")
         return {"type": "FeatureCollection", "features": [],

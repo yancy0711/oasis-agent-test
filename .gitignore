@@ -14,6 +14,7 @@ venv/
 .ipynb_checkpoints/
 
 # Frontend
+/node_modules/
 /frontend/node_modules/
 /frontend/dist/
 /frontend/playwright-report/
@@ -22,16 +23,34 @@ venv/
 # Local tools
 .vscode/
 .agents/
+.codex/
+.aws/
 
 # Runtime data
 /data/cache/*
+/data/thermal/
 !/data/cache/.gitkeep
 /outputs_run/
 /tmp/
 
 # Local notes
+/AGENTS.md
 /DEVELOPMENT.md
+/PIPELINE.md
 /PROJECT_STRUCTURE.md
+/REQUEST_FLOW.md
+/UI_CHANGES.md
+/frontend/docs/workbench/
+/docs/presentation-prep/
+/docs/sf-heat-pilot.md
+
+# Research work and drafts
+/experiments/
+/docs/research/
+/docs/paper/
+/docs/specs/
+/cli/download_sf_utci.py
+/progress.py
 
 # Operating system files
 .DS_Store

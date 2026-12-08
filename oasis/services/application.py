@@ -29,13 +29,14 @@ from oasis.contracts.domain import (AgentEvent, ExecutionProvenance, RoutingMode
 from oasis.core.cancellation import CancellationToken, RunCancelled
 from oasis.settings import PROJECT_ROOT, load_cfg
 from oasis.settings import load_profiles
-from oasis.core.outputs.report import render_diagnostic_report
+from oasis.core.outputs.report import render_diagnostic_report, thermal_methodology
 from oasis.core.data.geocoding import (AmbiguousPlaceError, cache_place_candidates,
                                        canonical_place_name, route_origin_options, search_origin_candidates,
                                        reverse_origin_address, select_place_candidate)
 from oasis.core.data.source_status import inspect_data_sources
+from oasis.core.data import regional
 from oasis.core.data.official_resources import discover_official_resources
-from oasis.core.cache import scoped_cache
+from oasis.core.cache import atomic_write_text, scoped_cache
 from oasis.core.spatial.routes import plan_point_to_nearest_site
 from oasis.services.run_store import RunStore
 
@@ -480,11 +481,29 @@ class OasisService:
 
     def resolve_place(self, place_name: str) -> dict:
         """Resolve a place or return opaque candidates for explicit HITL."""
+        regional_name = regional.regional_place(place_name)
+        if regional_name:
+            resolution_id = uuid4().hex
+            kind = "district" if regional_name != "Hong Kong" else "territory"
+            prefix = ("hk" if regional.hong_kong_place(regional_name)
+                      else "sz" if regional_name == regional.shenzhen.NAME else "worldpop")
+            label = regional.regional_place_label(regional_name)
+            selected = {"candidate_id": f"{prefix}:{resolution_id}", "canonical_name": regional_name,
+                        "display_name": label, "place_type": kind, "label": label}
+            with self.lock:
+                self.resolutions[resolution_id] = {"query": place_name, "regional_candidate": selected}
+            return {"resolution_id": resolution_id, "query": place_name, "ambiguous": False,
+                    "candidates": [selected], "selected": selected}
+        country = place_name.replace("，", ",").rsplit(",", 1)[-1].strip().casefold()
+        if country in {"china", "中国", "中國"}:
+            return self._resolve_international_place(place_name)
         try:
             selected, rows = select_place_candidate(place_name)
             ambiguous = False
         except AmbiguousPlaceError as exc:
             rows, selected, ambiguous = exc.candidates[:5], None, True
+        except ValueError:
+            return self._resolve_international_place(place_name)
         resolution_id = uuid4().hex
         with self.lock: self.resolutions[resolution_id] = {"query": place_name, "rows": rows}
         candidates = [self._candidate(row, index) for index, row in enumerate(rows)]
@@ -492,16 +511,53 @@ class OasisService:
         return {"resolution_id": resolution_id, "query": place_name, "ambiguous": ambiguous,
                 "candidates": candidates, "selected": chosen}
 
+    def _resolve_international_place(self, place_name: str) -> dict:
+        rows = regional.international_boundary_candidates(place_name)
+        if not rows:
+            raise ValueError(f"No automatic study boundary is available for '{place_name}'.")
+        resolution_id = uuid4().hex
+        candidates = []
+        for index, row in enumerate(rows):
+            canonical = row["display_name"]
+            label = regional.international_place_label(row)
+            candidates.append({"candidate_id": f"worldpop:{index}", "canonical_name": canonical,
+                               "display_name": label,
+                               "place_type": row.get("addresstype", "district"), "label": label})
+        with self.lock:
+            self.resolutions[resolution_id] = {"query": place_name, "regional_rows": {
+                candidate["candidate_id"]: (candidate, row) for candidate, row in zip(candidates, rows, strict=True)
+            }}
+        selected = candidates[0] if len(candidates) == 1 else None
+        return {"resolution_id": resolution_id, "query": place_name, "ambiguous": selected is None,
+                "candidates": candidates, "selected": selected,
+                "preview_boundary": {"type": "FeatureCollection", "features": [
+                    {"type": "Feature", "properties": {}, "geometry": rows[0]["geojson"]}
+                ]} if selected else None}
+
     def confirm_place(self, resolution_id: str, candidate_id: str) -> dict:
         """Confirm one retained candidate and write its canonical query cache."""
         with self.lock: resolution = self.resolutions.get(resolution_id)
         if resolution is None: raise KeyError("Unknown or expired place resolution")
+        if regional_rows := resolution.get("regional_rows"):
+            selected, row = regional_rows[candidate_id]
+            regional.confirm_international_boundary(selected["canonical_name"], row)
+            _, boundary = regional.automatic_boundary(selected["canonical_name"])
+            return {**selected, "query": resolution["query"], "boundary": regional.demand_preview(boundary),
+                    "socioeconomic_indicator": regional.socioeconomic_indicator(selected["canonical_name"])}
+        if selected := resolution.get("regional_candidate"):
+            if selected["candidate_id"] != candidate_id:
+                raise KeyError("Unknown place candidate")
+            return {**selected, "query": resolution["query"],
+                    "socioeconomic_indicator": regional.socioeconomic_indicator(selected["canonical_name"])}
         rows = resolution["rows"]
         try: index = int(candidate_id.split(":", 1)[0]); selected = rows[index]
         except (ValueError, IndexError): raise KeyError("Unknown place candidate") from None
         canonical = canonical_place_name(selected); cache_place_candidates(resolution["query"], rows, selected)
         return {**self._candidate(selected, index), "query": resolution["query"],
-                "canonical_name": canonical}
+                "canonical_name": canonical,
+                "boundary": {"type": "FeatureCollection", "features": [
+                    {"type": "Feature", "geometry": selected["geojson"], "properties": {}}
+                ]} if selected.get("geojson") else None}
 
     def reverse_route_origin(self, longitude: float, latitude: float) -> dict:
         """Resolve one exact browser coordinate into supported parent boundaries."""
@@ -588,14 +644,78 @@ class OasisService:
             "candidates": candidates,
         }
 
-    def upload_candidates(self, filename: str, content: bytes) -> dict:
+    def upload_candidates(self, filename: str, content: bytes,
+                          coordinate_system: str = "epsg", epsg: int = 4326) -> dict:
         """Store one CSV under an opaque ID and never expose its backend path."""
         name = Path(filename).name
         if Path(name).suffix.lower() != ".csv": raise ValueError("Candidate upload must be a CSV")
+        from oasis.core.data.candidate_csv import normalized_candidate_csv, preview_candidate_csv
+
         upload_id = uuid4().hex; path = self.upload_root / f"{upload_id}_{name}"
+        size = len(content)
+        if coordinate_system != "epsg" or epsg != 4326:
+            try:
+                content = normalized_candidate_csv(content, coordinate_system, epsg)
+            except (TypeError, RuntimeError) as exc:
+                raise ValueError("Could not transform the candidate coordinates from the selected CRS.") from exc
         path.write_bytes(content)
         with self.lock: self.uploads[upload_id] = path
-        return {"upload_id": upload_id, "filename": name, "size": len(content)}
+        try:
+            points = preview_candidate_csv(path)
+        except (ValueError, OSError):
+            points = []
+        return {"upload_id": upload_id, "filename": name, "size": size, "preview_points": points}
+
+    def upload_demand(self, filename: str, content: bytes, place_name: str,
+                      fields: dict[str, str], epsg: int, year: int | None,
+                      coordinate_system: str = "epsg") -> dict:
+        place_name = place_name.strip()
+        if not place_name or Path(filename).suffix.lower() not in {".geojson", ".json"}:
+            raise ValueError("A study area name and a GeoJSON file are required.")
+        place_name = regional.regional_place(place_name) or place_name
+        try:
+            areas = regional.parse_demand_upload(content, fields, epsg, coordinate_system)
+        except (TypeError, RuntimeError) as exc:
+            raise ValueError("Could not read the geometry or transform the selected CRS.") from exc
+        regional.validate_regional_upload(place_name, areas)
+        upload_id = uuid4().hex
+        metadata = {"filename": Path(filename).name, "place_name": place_name,
+                    "fields": fields, "epsg": epsg, "year": year, "coordinate_system": coordinate_system}
+        data = json.loads(areas.to_json(drop_id=True))
+        data["metadata"] = metadata
+        atomic_write_text(self.upload_root / f"{upload_id}_demand.geojson", json.dumps(data, ensure_ascii=False))
+        boundary = areas[["geometry"]].dissolve()
+        return {"upload_id": upload_id, **metadata, "units": len(areas),
+                "geometry": regional.demand_preview(areas), "boundary": regional.demand_preview(boundary)}
+
+    def regional_data(self, place_name: str) -> dict:
+        """Check the regional provider before the user commits to a run."""
+        name = regional.regional_place(place_name)
+        if not name:
+            raise ValueError("No automatic regional census adapter is registered for this place. Upload demand polygons.")
+        metadata, _, areas = regional.automatic_data(name)
+        field = regional.socioeconomic_indicator(name)
+        socioeconomic = regional.socioeconomic_metadata(field) if field else None
+        if socioeconomic is not None:
+            observed = int(areas[field].notna().sum()) if field in areas else None
+            socioeconomic.update(observed_zones=observed,
+                                 status="during_run" if observed is None else "ready" if observed else "unavailable")
+        return {"place_name": name, **metadata,
+                "units": len(areas), "older_units": int(areas["elderly_population"].notna().sum()),
+                "socioeconomic": socioeconomic,
+                "geometry": regional.demand_preview(areas)}
+
+    def regional_demand_geojson(self, place_name: str, layer: str = "demand") -> str:
+        name = regional.regional_place(place_name)
+        if not name:
+            raise ValueError("No automatic regional demand source is registered for this study area.")
+        if layer == "boundary":
+            metadata, areas = regional.automatic_boundary(name)
+        else:
+            metadata, _, areas = regional.automatic_data(name)
+        data = json.loads(areas.to_json(drop_id=True, to_wgs84=True))
+        data["metadata"] = {"place_name": name, **metadata}
+        return json.dumps(data, ensure_ascii=False)
 
     @staticmethod
     def _mode(value: str | None) -> RoutingMode:
@@ -607,6 +727,12 @@ class OasisService:
 
     def _internal_task(self, task: TaskSpec, candidate_upload_id: str | None) -> TaskSpec:
         """Bind an opaque upload to an internal path without persisting that path publicly."""
+        if task.demand_upload_id:
+            metadata, _ = regional.stored_demand(task.demand_upload_id, self.upload_root)
+            if metadata["place_name"] != task.place_name:
+                raise ValueError("The uploaded demand layer belongs to a different study area.")
+        if (task.demand_upload_id or regional.regional_place(task.place_name)) and task.mobility_scenario == "walk_drive_equity":
+            raise ValueError("Household vehicle availability is missing. Choose walking, cycling, or driving for this region.")
         data = {**task.model_dump(), "candidate_file": None}
         if candidate_upload_id:
             with self.lock:
@@ -626,6 +752,12 @@ class OasisService:
         llm_session_id: str | None = None,
     ) -> dict:
         """Persist and submit one immutable run specification."""
+        if spec.task.allow_hypothetical_sites and spec.task.analysis_goal == "facility_siting":
+            if spec.mode == "precise":
+                raise ValueError("Fixed-budget hypothetical planning is approximate only; use Quick or Auto, not Precise network")
+            spec = spec.model_copy(update={"mode": "quick"})
+        if spec.task.analysis_goal in {"minimum_facilities", "minimum_threshold"} and not spec.task.coverage_diagnostic_handles:
+            raise ValueError("Fix a travel-time threshold or a facility budget before running the coverage diagnostic.")
         internal_task = self._internal_task(spec.task, candidate_upload_id)
         run_id = uuid4().hex
         public_spec = spec.model_dump(mode="json")
@@ -736,10 +868,10 @@ class OasisService:
             if process is not None and process.is_alive():
                 with control.termination_lock:
                     self._terminate_process(process)
-                self.store.transition(
-                    run_id, ("queued", "running", "cancelling"), desired,
-                    progress=None, error=None,
-                )
+            self.store.transition(
+                run_id, ("queued", "running", "cancelling"), desired,
+                progress=None, error=None,
+            )
         return self.store.snapshot(run_id)
 
     @staticmethod
@@ -748,10 +880,13 @@ class OasisService:
         if process.pid is None:
             return
         if os.name == "nt":
-            subprocess.run(
-                ["taskkill", "/PID", str(process.pid), "/T", "/F"],
-                capture_output=True, check=False, timeout=5,
-            )
+            try:
+                subprocess.run(
+                    ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                    capture_output=True, check=False, timeout=3,
+                )
+            except subprocess.TimeoutExpired:
+                process.kill()
         else:
             try:
                 os.killpg(process.pid, signal.SIGTERM)
@@ -828,6 +963,12 @@ class OasisService:
                        "population_weighted_access_gini": baseline.get("population_weighted_access_gini"),
                        "mean_access_score": baseline.get("mean_access_score"),
                        "avg_walk": baseline.get("mean_travel_minutes")}
+        elif orch.ctx.has("hypothetical_coverage"):
+            extension = orch.ctx.get("hypothetical_coverage")
+            metrics = extension.get("metrics", {})
+            if extension.get("planning_mode") == "fixed_budget":
+                payload["routing_status"] = {"router": "haversine", "tier": "approximate", "modes": [orch.ctx.get("task").mobility_scenario],
+                                             "reason": "Post-paper hypothetical-site extension; no ORS matrix is requested"}
         for item in payload.get("results", []):
             if item.get("tool") == "build_travel_matrix" and item.get("ok"):
                 routing = dict(item.get("summary", {})); provenance = item.get("provenance") or {}
@@ -852,7 +993,12 @@ class OasisService:
         self._add_artifact(manifest, "heat_analysis", heat.get("analysis_chart"), root)
         if "report" not in manifest: self._add_artifact(manifest, "report", heat.get("report"), root)
         diagnostics = payload.get("diagnostics") or {}
-        for handle in ("minimum_facilities", "minimum_threshold", "reachability_analysis",
+        primary = (payload.get("task") or {}).get("analysis_goal")
+        for handle in ("minimum_facilities", "minimum_threshold", "coverage_alternative", "hypothetical_coverage"):
+            self._add_artifact(manifest, f"{handle}_map", (diagnostics.get(handle) or {}).get("map"), root)
+        if "map" not in manifest and primary in {"minimum_facilities", "minimum_threshold"}:
+            self._add_artifact(manifest, "map", (diagnostics.get(primary) or {}).get("map"), root)
+        for handle in ("minimum_facilities", "minimum_threshold", "coverage_alternative", "hypothetical_coverage", "reachability_analysis",
                        "scenario_comparison", "result_query_answers"):
             if "map" not in manifest:
                 diagnostic = diagnostics.get(handle) or {}
@@ -863,7 +1009,11 @@ class OasisService:
                 self._add_artifact(manifest, "map", map_path, root)
         if "report" not in manifest and (payload.get("recovery") or diagnostics):
             report = root / "feasibility_diagnostic.md"; report.parent.mkdir(parents=True, exist_ok=True)
-            report.write_text(render_diagnostic_report(payload.get("recovery"), diagnostics), encoding="utf-8")
+            content = render_diagnostic_report(payload.get("recovery"), diagnostics)
+            thermal = thermal_methodology(diagnostics.get("thermal", {}), (payload.get("task") or {}).get("heat_metric", "landsat_lst"))
+            if thermal:
+                content += "\n\n## Heat input and method\n\n" + thermal + "\n"
+            report.write_text(content, encoding="utf-8")
             manifest["report"] = report
         return manifest
 
@@ -881,18 +1031,13 @@ class OasisService:
             "allow_fallback": not precise,
         }
         cfg["data"] = deepcopy(cfg.get("data", {}))
-        cfg["data"]["landsat_environment_indices"] = {
-            **cfg["data"].get("landsat_environment_indices", {}),
-            # Keep the approximate preview fast; the precise phase computes
-            # and caches diagnostic optical indices with visible progress.
-            "enabled": precise,
-        }
         cfg["optimization"] = deepcopy(cfg.get("optimization", {}))
         if not precise:
             # A preview must become useful quickly, especially for large metros.
             # The precise phase retains the configured full sweep limits.
             cfg["optimization"]["solver_time_limit_s"] = min(
-                cfg["optimization"].get("solver_time_limit_s", 120), 30
+                cfg["optimization"].get("solver_time_limit_s", 120),
+                cfg["optimization"].get("solver_preview_time_limit_s", 60),
             )
             cfg["optimization"]["minimum_threshold_total_time_limit_s"] = min(
                 cfg["optimization"].get("minimum_threshold_total_time_limit_s", 90),
@@ -922,15 +1067,24 @@ class OasisService:
         task: TaskSpec, prior_preview: dict | None, payload: dict
     ) -> None:
         """Keep an explicitly labeled screening bound that sparse ORS cannot recompute."""
-        if task.analysis_goal != "minimum_facilities" or not prior_preview:
+        if task.analysis_goal not in {"minimum_facilities", "minimum_threshold"} or not prior_preview:
             return
         precise_diagnostics = payload.setdefault("diagnostics", {})
-        precise_facilities = precise_diagnostics.get("minimum_facilities") or {}
+        preview_alternative = (prior_preview.get("diagnostics") or {}).get("coverage_alternative") or {}
+        if not (precise_diagnostics.get("coverage_alternative") or {}).get("feasible") and preview_alternative.get("feasible"):
+            alternative = deepcopy(preview_alternative)
+            alternative["accuracy"] = "approximate_haversine"
+            precise_diagnostics["coverage_alternative"] = alternative
+            count = alternative.get("minimum_facilities")
+            count_text = f"a minimum of {count}" if count is not None else f"a feasible set of {alternative['feasible_facility_count']}"
+            payload["message"] = (str(payload.get("message") or "") +
+                f" Approximate Haversine alternative: at {alternative['threshold_minutes']:.1f} minutes, {count_text} facilities meet the coverage target. Their arrangement is available on the alternative map. This changes the requested threshold and has not been verified by ORS.")
+        if "minimum_threshold" not in task.coverage_diagnostic_handles:
+            return
         precise_threshold = precise_diagnostics.get("minimum_threshold") or {}
         preview_threshold = (prior_preview.get("diagnostics") or {}).get("minimum_threshold") or {}
         if (
-            precise_facilities.get("feasible")
-            or precise_threshold.get("feasible")
+            precise_threshold.get("feasible")
             or not preview_threshold.get("feasible")
         ):
             return
@@ -942,20 +1096,11 @@ class OasisService:
         )
         precise_diagnostics["approximate_minimum_threshold"] = screening
         prefix = str(payload.get("message") or "").strip()
-        preview_facilities = (prior_preview.get("diagnostics") or {}).get("minimum_facilities") or {}
-        coverage_target = float(preview_facilities.get("coverage_target", 1.0))
-        coverage_group = str(preview_facilities.get("coverage_group", "all")).replace("_", " ")
-        confirmed_threshold = float(preview_facilities.get("threshold_minutes", task.threshold_minutes))
         minutes = float(screening["minimum_threshold_minutes"])
         facilities = int(screening.get("n_facilities", task.n_facilities))
-        preview_message = (
-            f"No number of the retained candidate facilities can cover {coverage_target:.0%} "
-            f"of the {coverage_group} group within {confirmed_threshold:g} minutes. With "
-            f"{facilities} facilities, the smallest computed threshold is {minutes:.1f} "
-            f"minutes by {task.mobility_scenario.replace('_', ' ')}."
-        )
-        supplement = " The approximate Haversine screening result is retained"
-        supplement += f": {preview_message}"
+        qualifier = "minimum" if screening.get("search_complete", True) else "best feasible (minimum not proven)"
+        supplement = (f" The approximate Haversine screening result is retained: {qualifier} threshold "
+                      f"{minutes:.1f} minutes with {facilities} facilities. This is not an ORS network bound.")
         payload["message"] = prefix + supplement
 
     def _execute_phase(
@@ -965,6 +1110,7 @@ class OasisService:
         """Execute one auditable phase and return its terminal payload."""
         root = Path(self.cfg["output"]["dir"]) / "api_runs" / run_id / phase
         cfg = self._phase_config(phase, root)
+        cfg["output"]["input_layers"] = str(root.parent / "input_layers")
         with self.lock:
             control = self.controls[run_id]
             self.progress_clocks.pop(run_id, None)
@@ -1056,6 +1202,9 @@ class OasisService:
             notice = ""
             if execution.accuracy == "approximate":
                 notice = (
+                    "> **Post-paper hypothetical-site extension:** Approximate Haversine travel. "
+                    "Hypothetical premises, public access, and network coverage are unverified. No ORS refinement is scheduled.\n\n"
+                ) if task.allow_hypothetical_sites and task.analysis_goal == "facility_siting" else (
                     "> **Approximate preview (Haversine):** This report uses estimated "
                     "straight-line travel times. Wait for ORS refinement before treating "
                     "the siting result as final.\n\n"
@@ -1072,6 +1221,12 @@ class OasisService:
         payload = self._public(internal)
         payload["task"] = spec.task.model_dump(mode="json")
         payload["artifacts"] = self._publish_artifacts(run_id, phase, manifest, preview=preview)
+        if (phase == "precise" and prior_preview
+                and (payload.get("diagnostics", {}).get("coverage_alternative") or {}).get("accuracy") == "approximate_haversine"
+                and "coverage_alternative_map" not in payload["artifacts"]):
+            alternative_map = (prior_preview.get("artifacts") or {}).get("coverage_alternative_map")
+            if alternative_map:
+                payload["artifacts"]["coverage_alternative_map"] = alternative_map
         if (
             phase == "precise" and prior_preview
             and "map" not in payload["artifacts"]
@@ -1098,22 +1253,21 @@ class OasisService:
         reason = str(exc)
         guard_note = (
             " This is an OASIS request-volume guard, not an error returned by ORS."
-            if "planned ORS requests" in reason else ""
+            if "planned ORS requests" in reason else (
+                f" OASIS limits full-matrix travel thresholds to {self.cfg.get('accessibility', {}).get('ors_max_policy_threshold_minutes', 60):g} minutes. This is a local request-budget guard; ORS did not reject this request."
+                if "exceeds local full-matrix threshold limit" in reason or "exceeds ORS policy limit" in reason else ""
+            )
         )
-        warning = (
-            "The full study-area ORS matrix was unavailable, so the completed approximate "
-            f"selection result has been retained. Reason: {reason}{guard_note} Point route "
-            "planning remains available because it sends only a small shortlist to ORS. "
-            "For a full ORS matrix, reduce the travel threshold, choose fewer candidate "
-            "facility types, upload a smaller reviewed candidate set, or use a smaller "
-            "study area. Change mobility only when that matches the policy question."
-        )
+        warning = "ORS refinement is unavailable. The approximate result and its artifacts are retained."
         retained = deepcopy(payload)
-        retained["message"] = warning
+        # Keep the computed answer, including facility counts and feasibility.
+        # Refinement failure is metadata, not a replacement for the result.
         diagnostics = dict(retained.get("diagnostics") or {})
         diagnostics["precise_refinement"] = {
             "status": "unavailable", "reason": str(exc),
             "retained_result": "approximate_haversine",
+            "message": warning, "details": reason + guard_note,
+            "next_steps": "Point routing remains available on a selected-facility map. For full-matrix network refinement, review the study area, candidate types, or configured pair/request budget.",
         }
         retained["diagnostics"] = diagnostics
         artifact_name = "preview_report" if preview else "report"
@@ -1125,10 +1279,10 @@ class OasisService:
                 "the siting result as final.\n\n"
             )
             fallback_notice = (
-                "> **Approximate fallback (Haversine):** The full study-area ORS matrix "
-                "could not be completed, so the approximate selection result is retained. "
-                f"Reason: {exc} Point route planning remains available through a small "
-                "ORS shortlist.\n\n"
+                "> **Approximate result (Haversine):** The computed answer and map are retained; "
+                "they are not an ORS network guarantee.\n\n"
+                "<details><summary>ORS refinement details</summary>\n\n"
+                f"{reason}{guard_note}\n\n</details>\n\n"
             )
             report.write_text(
                 report.read_text(encoding="utf-8").replace(
@@ -1141,7 +1295,7 @@ class OasisService:
         self.store.transition(
             run_id, ("running",), "succeeded",
             preview_result=retained if preview else None,
-            result=None if preview else retained,
+            result=retained,
             error=str(exc), progress=None,
         )
         self.store.append_event(run_id, {
@@ -1257,8 +1411,9 @@ class OasisService:
             args=(run_cfg, run_id, task.model_dump(mode="json"), spec.model_dump(mode="json")),
             name=f"oasis-run-{run_id[:8]}",
         )
-        process.start()
         with self.lock:
+            control.token.check()
+            process.start()
             control.process = process
         heartbeat_interval = max(
             1.0, float(self.cfg.get("execution", {}).get("run_heartbeat_interval_s", 5))
@@ -1375,9 +1530,10 @@ class OasisService:
         raise ValueError("point route planning requires an available map result")
 
     def plan_point_route(
-        self, run_id: str, longitude: float, latitude: float, mode: str
+        self, run_id: str, longitude: float, latitude: float, mode: str, *, check=lambda: None
     ) -> dict:
         """Plan a transient clicked-point route from the map currently visible to the user."""
+        check()
         import geopandas as gpd
         from shapely.geometry import Point, shape
         from shapely.ops import unary_union
@@ -1433,14 +1589,15 @@ class OasisService:
                     accessibility.get("ors_base_url")
                     or "https://api.heigit.org/openrouteservice/v2/matrix"
                 ),
-                timeout_s=accessibility.get("ors_timeout_s", 60),
+                timeout_s=accessibility.get("point_route_timeout_s", 15),
                 request_interval_s=accessibility.get("ors_request_interval_s", 1.6),
                 candidate_limit=accessibility.get("point_route_candidate_limit", 15),
-                study_boundary=study_boundary,
+                study_boundary=study_boundary, cancel_check=check,
             )
 
-    def plan_place_route(self, run_id: str, query: str, mode: str) -> dict:
-        """Geocode one US origin inside the displayed study area and plan its route."""
+    def plan_place_route(self, run_id: str, query: str, mode: str, *, check=lambda: None) -> dict:
+        """Geocode an origin inside the displayed study area and plan its route."""
+        check()
         import geopandas as gpd
         from shapely.geometry import Point, shape
         from shapely.ops import unary_union
@@ -1458,15 +1615,21 @@ class OasisService:
             if feature.get("properties", {}).get("layer_kind") == "boundary"
         ]
         if not tract_features:
-            raise ValueError("the displayed map contains no Census tract geometry")
+            raise ValueError("the displayed map contains no demand zone geometry")
         areas = gpd.GeoDataFrame.from_features(tract_features, crs="EPSG:4326")
         study_boundary = unary_union([shape(feature["geometry"]) for feature in boundary_features]) \
             if boundary_features else areas.geometry.union_all()
         place_name = snapshot["task"]["place_name"]
+        country = place_name.rsplit(",", 1)[-1].strip().casefold()
+        countrycodes = "us" if country in {"usa", "united states", "us"} else None
         with scoped_cache(place_name):
-            rows = search_origin_candidates(query)
+            rows = search_origin_candidates(query, countrycodes=countrycodes, viewbox=study_boundary.bounds, check=check)
+            if not rows:
+                rows = search_origin_candidates(f"{query}, {place_name}", countrycodes=countrycodes, check=check)
+            if not rows:
+                rows = search_origin_candidates(query, countrycodes=countrycodes, check=check)
         if not rows:
-            raise ValueError(f"Location not found in the United States: {query}")
+            raise ValueError(f"No matching address or landmark found for '{query}'. Try a street address in {place_name} or select a point on the map.")
         matched = None
         for row in rows:
             try:
@@ -1499,7 +1662,12 @@ class OasisService:
                 },
             }
         row, point = matched
-        result = self.plan_point_route(run_id, float(point.x), float(point.y), mode)
+        try:
+            result = self.plan_point_route(run_id, float(point.x), float(point.y), mode, check=check)
+        except RunCancelled:
+            raise
+        except RuntimeError as exc:
+            raise RuntimeError(f"Starting point found: {row.get('display_name', query)}. Route planning failed: {exc}") from exc
         result["summary"].update({
             "origin_query": query,
             "origin_label": row.get("display_name", query),
@@ -1515,3 +1683,23 @@ class OasisService:
         if not path.is_file():
             raise KeyError("Unknown artifact")
         return path
+
+    def input_layers(self, run_id: str, previous_etag: str | None = None) -> tuple[str, dict | None]:
+        self.store.get(run_id)
+        root = Path(self.cfg["output"]["dir"]) / "api_runs" / run_id / "input_layers"
+        layers = {}
+        revisions = []
+        for kind in ("boundary", "tract", "candidate"):
+            path = root / f"{kind}.geojson"
+            try:
+                info = path.stat()
+            except FileNotFoundError:
+                continue
+            layers[kind] = path
+            revisions.append(f"{kind}:{info.st_mtime_ns}:{info.st_size}")
+        digest = hashlib.sha256(";".join(revisions).encode()).hexdigest()
+        etag = f'"{digest}"'
+        payload = None if previous_etag == etag else {
+            kind: json.loads(path.read_text(encoding="utf-8")) for kind, path in layers.items()
+        }
+        return etag, payload

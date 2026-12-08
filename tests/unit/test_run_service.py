@@ -38,6 +38,29 @@ def _parse_service(payload) -> OasisService:
     return service
 
 
+def test_solver_phase_budgets_use_configured_preview_limit():
+    service = _parse_service({})
+    service.cfg["optimization"].update(solver_time_limit_s=180, solver_preview_time_limit_s=60)
+    assert service._phase_config("quick", Path("outputs_run"))["optimization"]["solver_time_limit_s"] == 60
+    assert service._phase_config("precise", Path("outputs_run"))["optimization"]["solver_time_limit_s"] == 180
+    service.cfg["optimization"]["solver_time_limit_s"] = 20
+    assert service._phase_config("quick", Path("outputs_run"))["optimization"]["solver_time_limit_s"] == 20
+    assert service.cfg["optimization"]["solver_preview_time_limit_s"] == 60
+
+
+@pytest.mark.parametrize("primary", ["minimum_facilities", "minimum_threshold"])
+def test_diagnostic_artifacts_publish_both_maps_and_prefer_primary(tmp_path, primary):
+    service = _parse_service({})
+    diagnostics = {}
+    for name in ("minimum_facilities", "minimum_threshold"):
+        path = tmp_path / f"{name}.geojson"
+        path.write_text('{"type":"FeatureCollection","features":[]}', encoding="utf-8")
+        diagnostics[name] = {"map": str(path)}
+    result = service._artifacts("paired", {"task": {"analysis_goal": primary}, "diagnostics": diagnostics}, tmp_path)
+    assert result["map"] == result[f"{primary}_map"]
+    assert "minimum_facilities_map" in result and "minimum_threshold_map" in result
+
+
 def test_parse_requires_one_choice_when_the_model_extracts_multiple_places():
     service = _parse_service({
         "place_name": "Phoenix, Arizona, USA",
@@ -134,6 +157,7 @@ def test_precise_minimum_diagnostic_keeps_labeled_approximate_threshold_bound():
     task = TaskSpec(
         place_name="Phoenix, Arizona, USA", analysis_goal="minimum_facilities",
         n_facilities=10, threshold_minutes=15, coverage_target=1.0,
+        diagnostic_fixed_inputs=["n_facilities", "threshold_minutes"],
     )
     preview = {
         "message": (
@@ -161,8 +185,23 @@ def test_precise_minimum_diagnostic_keeps_labeled_approximate_threshold_bound():
     bound = precise["diagnostics"]["approximate_minimum_threshold"]
     assert bound["accuracy"] == "approximate_haversine"
     assert bound["minimum_threshold_minutes"] == 131.6
-    assert "No number of the retained candidate facilities" in precise["message"]
+    assert "not an ORS network bound" in precise["message"]
     assert precise["message"].count(ranking) == 1
+
+
+def test_count_only_diagnostic_retains_a_labeled_approximate_arrangement():
+    task = TaskSpec(place_name="Riverside", analysis_goal="minimum_facilities", threshold_minutes=12)
+    preview = {"diagnostics": {"coverage_alternative": {
+        "feasible": True, "threshold_minutes": 38.7, "minimum_facilities": 12,
+        "feasible_facility_count": 12, "selected_ids": ["a", "b"],
+    }}}
+    precise = {"message": "12 minutes is infeasible.", "diagnostics": {}}
+    OasisService._carry_preview_diagnostic_bounds(task, preview, precise)
+    alternative = precise["diagnostics"]["coverage_alternative"]
+    assert alternative["accuracy"] == "approximate_haversine"
+    assert alternative["selected_ids"] == ["a", "b"]
+    assert "minimum_threshold" not in precise["diagnostics"]
+    assert "38.7 minutes" in precise["message"] and "not been verified by ORS" in precise["message"]
 
 
 def test_parse_rejects_only_when_every_requested_result_is_unavailable():
@@ -472,6 +511,17 @@ def _terminal(service: OasisService, run_id: str) -> dict:
         time.sleep(0.01)
 
 
+def test_candidate_upload_previews_only_valid_coordinates(tmp_path, monkeypatch):
+    service = _service(tmp_path, monkeypatch)
+    payload = service.upload_candidates(
+        "sites.csv",
+        b"name,lat,lng,private_note\nLibrary,33.45,-112.07,private\nBad,100,-112,hidden\n",
+    )
+    assert payload["filename"] == "sites.csv"
+    assert payload["preview_points"] == [(-112.07, 33.45, "Library")]
+    assert payload["upload_id"] in service.uploads
+
+
 def test_auto_keeps_quick_preview_and_finishes_with_precise_provenance(tmp_path, monkeypatch):
     """Auto mode must preserve both accuracy phases and a stable spec hash."""
     service = _service(tmp_path, monkeypatch)
@@ -499,12 +549,41 @@ def test_auto_retains_approximate_result_when_precise_routing_fails(tmp_path, mo
         run_id = service.start_run(TaskSpec(place_name="New York"), "auto")["run_id"]
         snapshot = _terminal(service, run_id)
         assert snapshot["status"] == "succeeded"
-        assert snapshot["result"] is None
+        assert snapshot["result"]["ok"] is True
         assert snapshot["preview_result"]["ok"] is True
         assert snapshot["preview_result"]["execution"]["accuracy"] == "approximate"
-        assert "approximate selection result has been retained" in snapshot["preview_result"]["message"]
-        assert "Point route planning remains available" in snapshot["preview_result"]["message"]
+        assert snapshot["result"]["message"] == "done"
+        assert snapshot["result"]["diagnostics"]["precise_refinement"]["status"] == "unavailable"
+        report = service.artifact(run_id, "preview_report").read_text(encoding="utf-8")
+        assert "Approximate result (Haversine)" in report and "Wait for ORS refinement" not in report
         assert "Precise mode requires ORS" in snapshot["error"]
+    finally:
+        service.executor.shutdown(wait=True)
+
+
+def test_fallback_keeps_the_minimum_count_answer_and_map_as_a_terminal_result(tmp_path, monkeypatch):
+    class EstimateThenFailure(_RoutingOrchestrator):
+        def run(self, task):
+            if self.cfg["accessibility"]["router"] == "ors":
+                raise RuntimeError("Precise mode requires ORS: temporary provider failure")
+            payload = super().run(task)
+            path = Path(self.cfg["output"]["dir"]) / "minimum.geojson"
+            path.write_text('{"type":"FeatureCollection","features":[]}', encoding="utf-8")
+            payload["message"] = "Estimated minimum: 12 facilities within 45 minutes."
+            payload["diagnostics"] = {"minimum_facilities": {"feasible": True, "minimum_facilities": 12,
+                                     "feasible_facility_count": 12, "threshold_minutes": 45, "map": str(path)}}
+            return payload
+    service = _service(tmp_path, monkeypatch, EstimateThenFailure)
+    try:
+        run_id = service.start_run(TaskSpec(place_name="Riverside", analysis_goal="minimum_facilities", threshold_minutes=45), "auto")["run_id"]
+        snapshot = _terminal(service, run_id)
+        result = snapshot["result"]
+        assert snapshot["status"] == "succeeded" and result["ok"]
+        assert result["message"] == "Estimated minimum: 12 facilities within 45 minutes."
+        assert result["diagnostics"]["minimum_facilities"]["minimum_facilities"] == 12
+        assert "minimum_facilities_map" in result["artifacts"] and "map" in result["artifacts"]
+        assert service.artifact(run_id, "preview_minimum_facilities_map").is_file()
+        assert result["diagnostics"]["precise_refinement"]["retained_result"] == "approximate_haversine"
     finally:
         service.executor.shutdown(wait=True)
 
@@ -519,8 +598,10 @@ def test_auto_retains_preview_when_precise_guard_is_returned_as_agent_failure(tm
         assert snapshot["status"] == "succeeded"
         assert snapshot["preview_result"]["execution"]["accuracy"] == "approximate"
         assert snapshot["preview_result"].get("recovery") is None
-        assert "OASIS request-volume guard" in snapshot["preview_result"]["message"]
-        assert "reduce the travel threshold" in snapshot["preview_result"]["message"]
+        assert snapshot["result"]["message"] == "done"
+        refinement = snapshot["result"]["diagnostics"]["precise_refinement"]
+        assert "OASIS request-volume guard" in refinement["details"]
+        assert "Point routing remains available" in refinement["next_steps"]
     finally:
         service.executor.shutdown(wait=True)
 
@@ -630,12 +711,12 @@ def test_place_route_returns_preview_for_geocoded_origin_outside_study_area(tmp_
     service.store.put_artifacts(run_id, "quick", {"map": map_path})
     monkeypatch.setattr(
         "oasis.services.application.search_origin_candidates",
-        lambda query: [{"display_name": "Hong Kong", "lon": "114.17", "lat": "22.32"}],
+        lambda query, **kwargs: [{"display_name": "Los Angeles, USA", "lon": "-118.24", "lat": "34.05"}],
     )
     try:
-        result = service.plan_place_route(run_id, "Hong Kong", "walking")
+        result = service.plan_place_route(run_id, "Los Angeles", "walking")
         assert result["summary"]["status"] == "outside_study_area"
-        assert result["features"][0]["geometry"]["coordinates"] == [114.17, 22.32]
+        assert result["features"][0]["geometry"]["coordinates"] == [-118.24, 34.05]
     finally:
         service.executor.shutdown(wait=True)
 
@@ -649,8 +730,8 @@ def test_precise_mode_returns_an_explicit_approximate_fallback(tmp_path, monkeyp
         assert snapshot["status"] == "succeeded"
         assert "requires ORS network routing" in snapshot["error"]
         assert snapshot["result"]["execution"]["accuracy"] == "approximate"
-        assert "approximate selection result has been retained" in snapshot["result"]["message"]
-        assert "Point route planning remains available" in snapshot["result"]["message"]
+        assert snapshot["result"]["message"] == "done"
+        assert snapshot["result"]["diagnostics"]["precise_refinement"]["status"] == "unavailable"
     finally:
         service.executor.shutdown(wait=True)
 
@@ -681,6 +762,27 @@ def test_queued_cancel_is_idempotent_and_revision_is_immutable(tmp_path, monkeyp
     finally:
         release.set()
         blocker.result(timeout=2)
+        service.executor.shutdown(wait=True)
+
+
+def test_provider_retry_inherits_confirmed_task_and_mode(tmp_path, monkeypatch):
+    service = _service(tmp_path, monkeypatch)
+    task = TaskSpec(place_name="Los Angeles, California, USA", n_facilities=7, threshold_minutes=12)
+    parent = "osm-timeout-parent"
+    service.store.create(parent, {"task": task.model_dump(mode="json"), "mode": "precise"})
+    service.store.update(parent, status="awaiting_hitl")
+    captured = {}
+    def queue(spec, upload_id, **kwargs):
+        captured.update(spec=spec, upload_id=upload_id, **kwargs)
+        return {"run_id": "retry-child", "status": "queued", "mode": spec.mode}
+    monkeypatch.setattr(service, "_queue_run", queue)
+    try:
+        accepted = service.revise_run(parent)
+        assert accepted["run_id"] == "retry-child"
+        assert captured["spec"].task == task and captured["spec"].mode == "precise"
+        assert captured["parent_run_id"] == parent and captured["revision"] == 1
+        assert service.store.get(parent)["status"] == "awaiting_hitl"
+    finally:
         service.executor.shutdown(wait=True)
 
 
@@ -782,3 +884,33 @@ def test_hard_cancel_terminates_an_isolated_run_process():
 
     assert not process.is_alive()
     assert time.monotonic() - started < 6
+
+
+def test_place_route_preserves_scope_and_original_query(tmp_path, monkeypatch):
+    service = _service(tmp_path, monkeypatch)
+    task = TaskSpec(place_name="Riverside, California, USA")
+    run_id = "centre-spelling"
+    service.store.create(run_id, {"task": task.model_dump(mode="json"), "mode": "quick"})
+    service.store.update(run_id, status="succeeded", result={"artifacts": {}})
+    map_path = tmp_path / "map.geojson"
+    map_path.write_text(json.dumps({"type": "FeatureCollection", "features": [{"type": "Feature", "geometry": {"type": "Polygon", "coordinates": [[[-117.4,33.9],[-117.3,33.9],[-117.3,34],[-117.4,34],[-117.4,33.9]]]}, "properties": {"layer_kind": "tract", "GEOID": "1"}}]}), encoding="utf-8")
+    service.store.put_artifacts(run_id, "quick", {"map": map_path})
+    calls = []
+    def geocode(query, **kwargs):
+        calls.append((query, kwargs))
+        return [{"display_name": "Riverside Convention Center", "lon": "-117.3714766", "lat": "33.9852422"}]
+    monkeypatch.setattr("oasis.services.application.search_origin_candidates", geocode)
+    monkeypatch.setattr(service, "plan_point_route", lambda *args, **kwargs: {"type": "FeatureCollection", "features": [], "summary": {}})
+    try:
+        result = service.plan_place_route(run_id, "riverside Convention Centre", "cycling")
+        assert len(calls) == 1
+        assert all(call[1]["countrycodes"] == "us" and call[1]["viewbox"] == (-117.4,33.9,-117.3,34.0) for call in calls)
+        assert result["summary"]["origin_label"] == "Riverside Convention Center"
+        assert result["summary"]["origin_query"] == "riverside Convention Centre"
+        def unavailable(*args, **kwargs):
+            raise RuntimeError("ORS cycling-regular timed out")
+        monkeypatch.setattr(service, "plan_point_route", unavailable)
+        with pytest.raises(RuntimeError, match="Starting point found: Riverside Convention Center.*Route planning failed: ORS"):
+            service.plan_place_route(run_id, "riverside Convention Centre", "cycling")
+    finally:
+        service.executor.shutdown(wait=True)

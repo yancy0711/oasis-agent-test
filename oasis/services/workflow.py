@@ -2,34 +2,43 @@
 from __future__ import annotations
 
 import logging
+import json
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from functools import wraps
 from pathlib import Path
+from time import monotonic
 from typing import Callable
 
 import geopandas as gpd
 import numpy as np
 import pandas as pd
+import requests
 
 from oasis.agent.context import Context
 from oasis.contracts.domain import Provenance, TaskSpec, ToolError, ToolResult, ValueWeights
 from oasis.core.outputs.charts import heat_analysis_chart, pareto_chart
-from oasis.core.outputs.maps import (comparison_map, coverage_map, heat_exposure_map,
+from oasis.core.outputs.maps import (comparison_map, coverage_map, heat_exposure_map, input_layer,
                                      reachability_map, tract_indicator_map)
 from oasis.core.outputs.report import render_heat_report, render_report
-from oasis.core.cache import scoped_cache
+from oasis.core.cache import atomic_write_text, place_slug, scoped_cache
 from oasis.core.cancellation import RunCancelled
 from oasis.core.data.census import (derive_indicators, fetch_acs, fetch_block_group_population,
                                     fetch_county_geometry, fetch_tract_geometry)
 from oasis.core.data.geocoding import AmbiguousPlaceError, resolve_fips, resolve_place
 from oasis.core.data.heat import fetch_heat_exposure
+from oasis.core.data import grdi, regional
+from oasis.core.data.thermal import UTCI_AGGREGATION, UTCI_SOURCE, load_utci, thermal_layer, utci_paths
+from oasis.core.data.era5_download import cds_configured, regional_utci_files
+from oasis.core.data.candidate_csv import read_candidate_csv
 from oasis.core.data.environment import derive_environment_burden, fetch_environment_indices
 from oasis.core.data.population import population_raster_source
 from oasis.core.data.osm import fetch_candidates
+from oasis.core.data.overpass import OverpassUnavailable
 from oasis.core.data.opening_hours import filter_candidates_by_hours
 from oasis.core.optimization.mobility import compose_demand, scenario_modes
-from oasis.core.optimization.models import (build_demand_weights, minimum_coverage_threshold,
-                                       solve_lscp, solve_mclp)
+from oasis.core.optimization.models import (applied_demand_coefficients, build_demand_weights, minimum_coverage_threshold,
+                                       minimum_assignment_facilities, solve_lscp, solve_mclp)
+from oasis.core.optimization.recovery import minimum_assignment_threshold
 from oasis.core.optimization.pareto import coverage_pareto_sweep, non_dominated
 from oasis.services.registry import registry
 from oasis.core.spatial.accessibility import (
@@ -53,6 +62,10 @@ def _guard(name: str):
             """Execute a tool and preserve the ToolResult contract on failure."""
             try: return fn(*args, **kwargs)
             except RunCancelled: raise
+            except OverpassUnavailable as exc:
+                return ToolResult(ok=False, tool=name, summary={"provider_unavailable": True},
+                                  error=ToolError(kind="unknown", message=str(exc), retryable=False,
+                                                  hint="The OSM candidate source is unchanged. Retry later; no CSV upload is required."))
             except Exception as exc:
                 return ToolResult(ok=False, tool=name, error=ToolError(
                     kind="ambiguous" if isinstance(exc, AmbiguousPlaceError) else (
@@ -67,6 +80,14 @@ def _cfg(ctx: Context, section: str) -> dict:
     return ctx.get("config", {}).get(section, {})
 
 
+def _preview_input(ctx: Context, kind: str, frame: gpd.GeoDataFrame) -> None:
+    if directory := _cfg(ctx, "output").get("input_layers"):
+        try:
+            atomic_write_text(Path(directory) / f"{kind}.geojson", json.dumps(input_layer(frame, kind), ensure_ascii=False, allow_nan=False))
+        except (OSError, ValueError):
+            log.warning("Could not publish the %s map preview.", kind, exc_info=True)
+
+
 def _decision_inputs(demand: dict, travel: dict) -> tuple[np.ndarray, ...]:
     """Return aligned arrays for either tract or grouped multimodal demand."""
     population = np.asarray(travel.get("population", demand["population"]), dtype=float)
@@ -74,11 +95,19 @@ def _decision_inputs(demand: dict, travel: dict) -> tuple[np.ndarray, ...]:
         travel.get("vulnerable_mask", demand.get("vulnerable_mask", np.zeros(len(population), dtype=bool))),
         dtype=bool,
     )
+    indicators = travel.get("indicators", demand.get("indicators", {}))
+    if "base_index" in travel and "indicators" in demand:
+        base_index = np.asarray(travel["base_index"], dtype=int)
+        # Optional measurements can arrive after the travel matrix was assembled.
+        indicators = {
+            name: np.asarray(values, dtype=float)[base_index]
+            for name, values in demand["indicators"].items()
+        }
     return (
         np.asarray(travel["matrix"], dtype=float),
         population,
         np.asarray(travel.get("equity_population", demand.get("equity_population", population * legacy_mask)), dtype=float),
-        travel.get("indicators", demand.get("indicators", {})),
+        indicators,
     )
 
 
@@ -259,11 +288,42 @@ def validate_constraints(ctx: Context) -> ToolResult:
                                           hint="Ask the user to change the global budget or regional minimum.", retryable=False))
     return ToolResult(ok=True, tool="validate_constraints", handle="constraint_validation", summary=summary)
 
-@registry.register("resolve_study_area", "Resolve a US place to a boundary and state/county FIPS.",
+@registry.register("resolve_study_area", "Resolve a confirmed study boundary and its regional data source.",
                    {"place_name": {"type": "string"}})
 @_guard("resolve_study_area")
 def resolve_study_area(ctx: Context, place_name: str, year: int | None = None) -> ToolResult:
     """Resolve a place boundary and its state/county FIPS identifiers."""
+    task = ctx.get("task", None)
+    upload_id = getattr(task, "demand_upload_id", None)
+    regional_name = regional.regional_place(place_name)
+    if upload_id or regional_name:
+        if upload_id:
+            meta, areas = regional.stored_demand(upload_id)
+            if meta["place_name"] != place_name:
+                raise ValueError("This demand upload belongs to a different study area.")
+            boundary, vintage = areas[["geometry"]].dissolve(), meta["year"]
+            source = f"Uploaded demand GeoJSON: {meta['filename']}"
+            input_crs = "GCJ-02 (approximate inverse)" if meta.get("coordinate_system") == "gcj02" else f"EPSG:{meta['epsg']}"
+            notes = f"Human-confirmed fields: {meta['fields']}; input {input_crs}"
+        else:
+            metadata, boundary, areas = regional.automatic_data(regional_name)
+            place_name, vintage = regional_name, metadata["year"]
+            source = metadata["source"]
+            notes = f"{metadata['source_url']}; {metadata['notes']}"
+        cache_scope = place_slug(f"{upload_id}-{place_name}" if upload_id else place_name)
+        provenance = Provenance(source=source, record_count=len(areas), crs="EPSG:4326",
+                                notes=f"Year: {vintage or 'not supplied'}; {notes}")
+        area_km2 = float(boundary.to_crs(boundary.estimate_utm_crs()).geometry.union_all().area / 1_000_000)
+        study = {"place_name": place_name, "input_place_name": place_name, "year": vintage,
+                 "boundary": boundary, "place_type": "uploaded" if upload_id else "district",
+                 "area_km2": area_km2, "cache_scope": cache_scope, "regional_demand": areas,
+                 "regional_provenance": provenance, "regional_timezone": regional.regional_timezone(place_name)}
+        ctx.put("study", study, provenance)
+        _preview_input(ctx, "boundary", boundary)
+        _preview_input(ctx, "tract", areas)
+        return ToolResult(ok=True, tool="resolve_study_area", handle="study", provenance=provenance,
+                          summary={"canonical_name": place_name, "place_type": study["place_type"],
+                                   "area_km2": area_km2, "year": vintage})
     year = int(year or _cfg(ctx, "data").get("census_vintage", 2022))
     expect_level = 6 if "county" in place_name.lower() else None
     boundary = resolve_place(place_name, expect_level)
@@ -286,25 +346,25 @@ def resolve_study_area(ctx: Context, place_name: str, year: int | None = None) -
     prov = Provenance(source="OpenStreetMap Nominatim + US Census Geocoder", record_count=len(boundary),
                       notes=f"type={place_type}; area_km2={study['area_km2']:.1f}; cache={cache_scope}")
     ctx.put("study", study, prov)
+    _preview_input(ctx, "boundary", boundary)
     return ToolResult(ok=True, tool="resolve_study_area", handle="study", provenance=prov,
                       summary={**fips, "county_fips_list": county_fips_list, "place_type": place_type, "admin_level": study["admin_level"],
                                "area_km2": study["area_km2"], "cache_scope": cache_scope,
                                "canonical_name": canonical_name, "year": year})
 
 
-@registry.register("prepare_demand", "Fetch and align ACS, TIGER, and Landsat tract demand data.")
-@_guard("prepare_demand")
-def prepare_demand(ctx: Context, study_handle: str = "study", start_date: str = "2022-06-01",
-                   end_date: str = "2022-08-31") -> ToolResult:
-    """Build aligned tract demand areas, points, indicators, and lineage."""
-    study = ctx.get(study_handle)
+def _utci_failure(detail: str) -> ToolResult:
+    return ToolResult(ok=False, tool="prepare_demand", summary={"utci_unavailable": True},
+                      error=ToolError(kind="not_found", message=f"Could not use UTCI for this run: {detail}",
+                                      retryable=False))
+
+
+def _us_demand_areas(ctx: Context, study: dict, data_cfg: dict):
+    """Assemble the US ACS and TIGER inputs for demand preparation."""
     state, year = study["state_fips"], study["year"]
     counties = study.get("county_fips_list", [study["county_fips"]])
     if not counties:
         raise ValueError("No counties resolved for the study area")
-    data_cfg = _cfg(ctx, "data")
-    ctx.check_cancelled()
-
     population_source = (
         population_raster_source(year, data_cfg["population_grid"])
         if "population_grid" in data_cfg else None
@@ -364,6 +424,90 @@ def prepare_demand(ctx: Context, study_handle: str = "study", start_date: str = 
             pd.concat(parts["block_groups"], ignore_index=True), geometry="geometry",
             crs=parts["block_groups"][0].crs,
         )
+    provenance = [Provenance(source=f"US Census ACS {year} 5-year", record_count=len(demographics), crs="none"),
+                  Provenance(source=f"US Census TIGER/Line {year}", record_count=len(tracts))]
+    return areas, population_source, population_areas, provenance
+
+
+def _regional_socioeconomic(ctx: Context, study: dict, areas: gpd.GeoDataFrame) -> dict:
+    field = regional.socioeconomic_indicator(study["place_name"])
+    if not field:
+        return {}
+    info = regional.socioeconomic_metadata(field)
+    provenance = None
+    if field == grdi.FIELD:
+        ctx.progress("Preparing regional GRDI", 0, len(areas))
+        try:
+            areas[field], provenance = grdi.sample_grdi(
+                areas, ctx.check_cancelled,
+                lambda done, total: ctx.progress("Downloading GRDI v1", done, total, unit="bytes"),
+            )
+            ctx.progress("Preparing regional GRDI", len(areas), len(areas))
+        except RunCancelled:
+            raise
+        except (OSError, ValueError, requests.RequestException) as exc:
+            log.warning("Regional GRDI unavailable: %s", exc)
+            info["message"] = "Cannot read GRDI v1. Retry the download or set OASIS_GRDI_PATH."
+    elif study.get("place_type") == "uploaded":
+        try:
+            areas[field] = regional.matching_hong_kong_income(study["place_name"], areas)
+        except (OSError, ValueError, requests.RequestException) as exc:
+            log.warning("Cannot verify uploaded zones against Hong Kong census: %s", exc)
+            info["message"] = "The official Hong Kong census groups could not be verified."
+    if field not in areas:
+        areas[field] = np.nan
+    observed = int(areas[field].notna().sum())
+    info.update(observed_zones=observed, demand_zones=len(areas),
+                status="ready" if observed else "unavailable")
+    if observed and field == regional.HK_INCOME_FIELD:
+        provenance = Provenance(
+            source=info["source"], record_count=observed, crs="EPSG:4326",
+            notes=f"{info['method']} {info['source_url']}",
+        )
+    if observed and provenance:
+        ctx.put("regional_socioeconomic_input", field, provenance)
+    elif field == regional.HK_INCOME_FIELD and study.get("place_type") == "uploaded":
+        info.setdefault("message", "Income shares require matching official small TPU group IDs and boundaries.")
+    return info
+
+
+def _public_objective_weights(weights: ValueWeights | None, demand: dict) -> dict:
+    field = demand.get("socioeconomic", {}).get("indicator", "poverty_rate")
+    return {
+        field if name == "poverty_rate" else name: value
+        for name, value in weights.model_dump().items() if value > 0
+    } if weights else {}
+
+
+@registry.register("prepare_demand", "Fetch and align population, tract boundaries, and confirmed heat exposure.")
+@_guard("prepare_demand")
+def prepare_demand(ctx: Context, study_handle: str = "study", start_date: str = "2022-06-01",
+                   end_date: str = "2022-08-31") -> ToolResult:
+    """Build aligned tract demand areas, points, indicators, and lineage."""
+    study = ctx.get(study_handle)
+    year = study["year"]
+    regional_demand = "regional_demand" in study
+    data_cfg = _cfg(ctx, "data")
+    task = ctx.get("task", None)
+    heat_metric = getattr(task, "heat_metric", "landsat_lst")
+    local_utci = utci_paths({"data": data_cfg})
+    can_download_utci = heat_metric == "utci" and cds_configured()
+    timezone = study.get("regional_timezone", data_cfg.get("utci_timezone", "UTC"))
+    if heat_metric == "utci" and not (local_utci or can_download_utci):
+        return _utci_failure("Configure Copernicus CDS access or set OASIS_UTCI_PATH to ERA5-HEAT NetCDF data.")
+    ctx.check_cancelled()
+
+    if regional_demand:
+        areas = study["regional_demand"].copy()
+        areas["GEOID"] = areas["GEOID"].astype("string")
+        areas["elderly_ratio"] = areas["elderly_population"].div(areas["total_population"].replace(0, np.nan))
+        areas["poverty_rate"] = np.nan
+        population_source = population_areas = None
+        provenance = [study["regional_provenance"]]
+        ctx.progress("Regional boundary and population ready", len(areas), len(areas))
+    else:
+        areas, population_source, population_areas, provenance = _us_demand_areas(ctx, study, data_cfg)
+    _preview_input(ctx, "tract", areas)
     heat_error = None
     try:
         with scoped_cache(study["cache_scope"]):
@@ -384,10 +528,12 @@ def prepare_demand(ctx: Context, study_handle: str = "study", start_date: str = 
     except RunCancelled:
         raise
     except Exception as exc:
-        if getattr(ctx.get("task", None), "analysis_goal", None) == "heat_review":
+        if heat_metric == "landsat_lst" and getattr(task, "analysis_goal", None) == "heat_review":
             raise RuntimeError(f"Landsat heat exposure acquisition failed: {exc}") from exc
         heat_error = f"{type(exc).__name__}: {exc}"
-        log.warning("Landsat heat unavailable; continuing with a neutral non-temperature indicator: %s", exc)
+        lst_fallback = ("unavailable as a comparison layer" if heat_metric == "utci"
+                        else "unavailable; omitted from heat diagnostics and siting weights")
+        log.warning("Landsat heat %s: %s", lst_fallback, exc)
         heat = pd.DataFrame({
             "GEOID": areas["GEOID"].astype("string"), "mean_lst": np.nan,
             "population_weighted_lst": np.nan, "exposure_gap": np.nan,
@@ -396,7 +542,7 @@ def prepare_demand(ctx: Context, study_handle: str = "study", start_date: str = 
         heat_prov = Provenance(
             source="Landsat 8/9 Collection 2 Level-2 via Microsoft Planetary Computer",
             tier="live", record_count=0, crs="none",
-            notes=f"unavailable; neutral heat indicator used for non-heat analysis; {heat_error}",
+            notes=f"{lst_fallback}; {heat_error}",
         )
     ctx.check_cancelled()
     areas = areas.merge(heat, on="GEOID", how="left", validate="one_to_one")
@@ -411,29 +557,78 @@ def prepare_demand(ctx: Context, study_handle: str = "study", start_date: str = 
         else "population_weighted_grid"
     )
     areas["heat_exposure_method"] = (
-        "unavailable_neutral" if heat_error else
-        np.where(weighted_ok, weighted_method, "tract_mean_fallback")
+        np.where(weighted_ok, weighted_method, np.where(areas["mean_lst"].notna(), "tract_mean_fallback", None))
     )
     missing_heat = int(areas["heat_exposure"].isna().sum())
-    heat_median = areas["heat_exposure"].median()
-    areas["heat_exposure"] = areas["heat_exposure"].fillna(
-        float(heat_median) if np.isfinite(heat_median) else 0.0
-    )
+    lst_available = missing_heat < len(areas)
     quality = ctx.get("quality", {})
     quality["heat"] = {"missing_tracts": missing_heat, "total_tracts": len(areas),
                        "population_weighted_tracts": int(weighted_ok.sum()),
                        "tract_mean_fallbacks": int((~weighted_ok).sum()),
                        "minimum_valid_population_share": minimum_share,
                        "population_grid": population_source,
-                       "status": "unavailable" if heat_error else "ready",
+                       "status": "ready" if lst_available else "unavailable",
                        "error": heat_error,
-                       "imputation": ("neutral constant; not interpretable as temperature" if heat_error
-                                      else "median" if missing_heat else "none")}
+                       "heat_metric": heat_metric, "imputation": "none"}
     ctx.put("quality", quality)
     metric_crs = pick_metric_crs(areas)
     areas["population_density"] = areas["total_population"].astype(float) / _land_area_km2(areas).replace(0, np.nan)
     areas = areas.loc[areas["total_population"].fillna(0).gt(0)].reset_index(drop=True)
+    socioeconomic = _regional_socioeconomic(ctx, study, areas) if regional_demand else {}
+    if socioeconomic.get("status") == "ready":
+        _preview_input(ctx, "tract", areas)
+    thermal_layers = {}
+    utci_prov = None
+    if lst_available:
+        areas["lst_exposure_c"] = areas["heat_exposure"]
+        thermal_layers["landsat_lst"] = thermal_layer("landsat_lst", start_date, end_date)
+        _preview_input(ctx, "tract", areas)
+    if local_utci or can_download_utci:
+        try:
+            ctx.progress("ERA5-HEAT: preparing regional UTCI", 0, 1, unit="stages")
+            try:
+                values, cells = load_utci(local_utci, areas, start_date, end_date, timezone=timezone,
+                                          cancel_check=ctx.check_cancelled)
+            except (ValueError, OSError):
+                if not can_download_utci:
+                    raise
+                files = regional_utci_files(areas, start_date, end_date, timezone,
+                                            progress=ctx.progress, cancel_check=ctx.check_cancelled)
+                values, cells = load_utci(files, areas, start_date, end_date, timezone=timezone, cds_download=True,
+                                          cancel_check=ctx.check_cancelled)
+            areas["utci_c"] = values
+            _preview_input(ctx, "tract", areas)
+            metadata = thermal_layer("utci", start_date, end_date, timezone)
+            metadata["source_cells"] = cells
+            thermal_layers["utci"] = metadata
+            utci_prov = Provenance(
+                source=UTCI_SOURCE, tier="cache", record_count=cells, crs="EPSG:4326",
+                notes=f"{start_date} to {end_date}; {metadata['aggregation']} Role: "
+                      + ("run heat input." if heat_metric == "utci" else "map view only."),
+            )
+            ctx.progress("ERA5-HEAT: UTCI ready", 1, 1, unit="stages")
+        except RunCancelled:
+            raise
+        except Exception as exc:
+            if heat_metric == "utci":
+                return _utci_failure(str(exc))
+            log.warning("Optional UTCI map layer unavailable: %s", exc)
+            quality["heat"]["utci_view_unavailable"] = str(exc)
+    if heat_metric == "utci":
+        areas["heat_exposure"] = areas["utci_c"]
+        areas["heat_exposure_method"] = "era5_heat_utci"
+        quality["heat"] = {
+            "status": "ready", "heat_metric": "utci",
+            "missing_tracts": 0, "total_tracts": len(areas),
+            "population_weighted_tracts": 0, "tract_mean_fallbacks": 0,
+            "imputation": "none", "source_cells": cells, "lst_available": "landsat_lst" in thermal_layers,
+        }
+    quality["heat"]["thermal_layers"] = thermal_layers
     points, population = centroids(areas).reset_index(drop=True), areas["total_population"].to_numpy(float)
+    if regional_demand:
+        polygons = areas.geometry.to_crs(points.crs).reset_index(drop=True)
+        outside = ~points.geometry.covered_by(polygons)
+        points.loc[outside, "geometry"] = polygons.loc[outside].representative_point()
     if "no_vehicle_ratio" not in areas:
         areas["no_vehicle_ratio"] = np.nan
     vehicle_missing = int(areas["no_vehicle_ratio"].isna().sum())
@@ -442,42 +637,81 @@ def prepare_demand(ctx: Context, study_handle: str = "study", start_date: str = 
         vehicle_median = 0.0
     areas["no_vehicle_ratio"] = areas["no_vehicle_ratio"].fillna(vehicle_median).clip(0, 1)
     quality["mobility"] = {
-        "source": "ACS B08201 household vehicle availability",
+        "source": ("Unavailable for this regional dataset" if regional_demand else "ACS B08201 household vehicle availability"),
         "missing_tracts": vehicle_missing,
         "total_tracts": len(areas),
-        "imputation": "median" if vehicle_missing else "none",
+        "imputation": "not used for single-mode routing" if regional_demand else ("median" if vehicle_missing else "none"),
         "interpretation": "tract-level household proxy, not individual travel behavior",
     }
     vulnerability_cfg = _cfg(ctx, "vulnerability") or DEFAULT_VULNERABILITY_CONFIG
+    socioeconomic_field = socioeconomic.get("indicator", "poverty_rate")
+    if socioeconomic:
+        quality["socioeconomic"] = socioeconomic
+        ctx.put("socioeconomic", socioeconomic)
+        vulnerability_cfg = {
+            **vulnerability_cfg,
+            "indicators": {socioeconomic_field if name == "poverty_rate" else name: definition
+                           for name, definition in vulnerability_cfg.get("indicators", {}).items()},
+        }
+    if regional_demand:
+        quality["regional_data"] = {
+            "source": study["regional_provenance"].source, "year": year,
+            "missing": ["poverty_rate", "no_vehicle_ratio"] + (["elderly_ratio"] if areas["elderly_ratio"].isna().all() else []),
+        }
     custom_vulnerability_weights = None
     task_weights = getattr(ctx.get("task", None), "weights", None)
     if task_weights:
         public_weights = task_weights.normalized().model_dump()
+        if socioeconomic:
+            public_weights[socioeconomic_field] = public_weights.pop("poverty_rate")
         custom_vulnerability_weights = {
             name: public_weights.get(name, 0.0)
             for name in vulnerability_cfg.get("indicators", {})
         }
+    observed = areas[["elderly_ratio", socioeconomic_field, "heat_exposure"]].copy()
     areas, vulnerability_score, priority_mask, vulnerability = analyze_vulnerability(
         areas, vulnerability_cfg, custom_vulnerability_weights,
         progress=lambda label, done, total: ctx.progress(label, done, total, unit="stages"),
     )
+    if socioeconomic:
+        areas[socioeconomic_field] = observed[socioeconomic_field]
+    observed["vulnerability_score"] = vulnerability_score
+    relationships = _input_relationships(observed)
+    if relationships:
+        vulnerability["diagnostic_correlation"] = relationships
+    if heat_audit := next((item for item in vulnerability.get("missingness", []) if item["indicator"] == "heat_exposure"), None):
+        if heat_audit["fill_value"] is not None:
+            quality["heat"]["imputation"] = f"{heat_audit['strategy']} in the vulnerability model"
     quality["vulnerability"] = vulnerability
     ctx.put("quality", quality)
+    if thermal_layers:
+        areas.attrs["thermal_layers"] = thermal_layers
+        areas.attrs["run_heat_metric"] = heat_metric
     vulnerability_missing = ",".join(
         f"{item['indicator']}:{item['missing_count']}/{len(areas)}"
-        for item in vulnerability["missingness"]
+        for item in vulnerability.get("missingness", [])
     )
-    ctx.put("vulnerability_analysis", vulnerability, Provenance(
+    vulnerability_provenance = Provenance(
         source="Configured vulnerability preprocessing", tier="live",
         record_count=len(areas), crs=str(areas.crs or "none"),
-        notes=(f"normalization={vulnerability['normalization']}; "
-               f"active_scheme={vulnerability['active_scheme']}; "
-               f"priority={vulnerability['priority_definition']}; "
+        notes=(f"normalization={vulnerability.get('normalization')}; "
+               f"active_scheme={vulnerability.get('active_scheme')}; "
+               f"priority={vulnerability.get('priority_definition')}; "
+               f"indicators={','.join(vulnerability.get('indicator_directions', {}))}; "
                f"missing={vulnerability_missing}; "
                "directions and missing-value policies are explicit in config/settings.yaml"),
-    ))
+    ) if vulnerability["status"] == "ready" else None
+    ctx.put("vulnerability_analysis", vulnerability, vulnerability_provenance)
     indicators = {name: areas[name].to_numpy(float) for name in
-                  ["population_density", "elderly_ratio", "poverty_rate", "heat_exposure"]}
+                  ["population_density", "elderly_ratio", socioeconomic_field, "heat_exposure"]
+                  if np.isfinite(areas[name].to_numpy(float)).any()}
+    if socioeconomic and socioeconomic_field in indicators:
+        # The API/profile field is stable. The observed series keeps its own name and units.
+        socioeconomic_values = observed[socioeconomic_field]
+        median = socioeconomic_values.median()
+        indicators["poverty_rate"] = socioeconomic_values.fillna(median).to_numpy(float)
+        if socioeconomic_values.nunique() >= 2:
+            socioeconomic["objective_median_filled_zones"] = int(socioeconomic_values.isna().sum())
     indicators["vulnerability_score"] = vulnerability_score
     elderly_population = areas.get(
         "elderly_population", areas["elderly_ratio"].fillna(0) * areas["total_population"]
@@ -500,10 +734,9 @@ def prepare_demand(ctx: Context, study_handle: str = "study", start_date: str = 
               "group_population": group_population,
               "equity_population": group_population["vulnerability_priority"],
               "priority_mask": priority_mask,
-              "vulnerable_mask": priority_mask, "indicators": indicators}
-    provenance = [Provenance(source=f"US Census ACS {year} 5-year", record_count=len(demographics), crs="none"),
-                  Provenance(source=f"US Census TIGER/Line {year}", record_count=len(tracts))]
-    if population_source:
+              "vulnerable_mask": priority_mask, "indicators": indicators, "observed_indicators": observed,
+              "socioeconomic": socioeconomic}
+    if population_source and weighted_ok.any():
         provenance.append(Provenance(
             source=(f"US Census ACS {year} 5-year block-group population + TIGER/Line {year}"
                     if population_source["provider"] == "census_block_group" else
@@ -517,16 +750,36 @@ def prepare_demand(ctx: Context, study_handle: str = "study", start_date: str = 
                 f"fallback_tracts={int((~weighted_ok).sum())}; source={population_source.get('url')}"
             ),
         ))
-    provenance.append(heat_prov)
+    if lst_available:
+        provenance.append(heat_prov)
+    if utci_prov:
+        provenance.append(utci_prov)
     ctx.put("demand", demand, provenance)
-    return ToolResult(ok=True, tool="prepare_demand", handle="demand", provenance=heat_prov,
+    return ToolResult(ok=True, tool="prepare_demand", handle="demand",
+                      provenance=utci_prov if heat_metric == "utci" else heat_prov if lst_available else None,
                       summary={"tracts": len(areas), "vulnerability_priority_tracts": int(priority_mask.sum()),
-                               "vulnerability_definition": vulnerability["priority_definition"],
+                               "heat_metric": heat_metric,
+                               "vulnerability_definition": vulnerability.get("priority_definition"),
                                "equity_group": "population_in_composite_vulnerability_priority_tracts",
                                "population_weighted_heat_tracts": int(weighted_ok.sum()),
                                "heat_missing_tracts": missing_heat, "heat_imputation": quality["heat"]["imputation"],
                                "vehicle_missing_tracts": vehicle_missing,
                                "mean_no_vehicle_household_ratio": float(areas["no_vehicle_ratio"].mean())})
+
+
+def _input_relationships(observed: pd.DataFrame) -> dict:
+    return analyze_feature_relationships(observed, {
+        "elderly_ratio": "vulnerability input",
+        "poverty_rate": "vulnerability input",
+        "low_income_household_share": "2021 domestic household income share",
+        "deprivation_index": "relative deprivation index",
+        "heat_exposure": "measured thermal exposure",
+        "vulnerability_score": "derived composite score",
+        "mean_ndvi": "vegetation proxy",
+        "mean_ndbi": "built-up proxy",
+        "mean_albedo": "broadband albedo proxy",
+        "environment_burden": "composite environment burden",
+    })
 
 
 @registry.register(
@@ -563,81 +816,81 @@ def prepare_built_environment(
     except RunCancelled:
         raise
     except Exception as exc:
-        areas = demand["areas"].copy()
-        for name in ("mean_ndvi", "mean_ndbi", "mean_albedo"):
-            areas[name] = np.nan
-        areas["environment_components_available"] = 0
-        areas["environment_burden"] = 0.5
-        indicators = dict(demand["indicators"])
-        indicators["environment_burden"] = np.full(len(areas), 0.5)
-        demand = {**demand, "areas": areas, "indicators": indicators}
         summary = {
             "status": "unavailable",
             "reason": f"{type(exc).__name__}: {exc}",
-            "role": "neutral_constant_not_interpretable_as_environmental_difference",
-            "path_heat_exposure": "not_in_objective_without_real_route_geometry_for_each_demand_site_pair",
+            "burden_observed_zones": 0,
+            "demand_zones": len(demand["areas"]),
+            "burden_imputed_zones": 0,
+            "burden_observed_share": 0.0,
+            "burden_low_coverage": True,
         }
-        provenance = Provenance(
-            source="Landsat 8/9 Collection 2 Level-2 surface reflectance",
-            tier="live", record_count=0, crs="none",
-            notes=f"NDVI, NDBI, and albedo unavailable; neutral burden used; {summary['reason']}",
-        )
-        ctx.put("demand", demand, provenance)
-        ctx.put("built_environment", summary, provenance)
+        ctx.put("built_environment", summary)
         quality = ctx.get("quality", {}); quality["built_environment"] = summary
         ctx.put("quality", quality)
-        return ToolResult(ok=True, tool="prepare_built_environment",
-                          handle="built_environment", provenance=provenance, summary=summary)
-    areas = demand["areas"].drop(
+        return ToolResult(ok=True, tool="prepare_built_environment", handle="built_environment", summary=summary)
+    original = demand["areas"]
+    areas = original.drop(
         columns=[name for name in ("mean_ndvi", "mean_ndbi", "mean_albedo", "environment_valid_pixel_count")
                  if name in demand["areas"]]
     ).merge(indices, on="GEOID", how="left", validate="one_to_one")
+    areas.attrs.update(original.attrs)
     burden = derive_environment_burden(areas)
     for name in burden:
         areas[name] = burden[name]
+    observed_burden = areas["environment_burden"].where(areas["environment_components_available"].gt(0))
+    burden_observed_zones = int(observed_burden.notna().sum())
+    burden_imputed_zones = int(areas["environment_burden"].notna().sum()) - burden_observed_zones
+    observed_share = burden_observed_zones / len(areas) if len(areas) else 0.0
     indicators = dict(demand["indicators"])
-    indicators["environment_burden"] = areas["environment_burden"].to_numpy(float)
+    indicators.pop("environment_burden", None)
+    if burden_observed_zones:
+        indicators["environment_burden"] = areas["environment_burden"].to_numpy(float)
     demand = {**demand, "areas": areas, "indicators": indicators}
-    fields = ["mean_ndvi", "mean_ndbi", "mean_albedo"]
-    relationships = analyze_feature_relationships(areas, {
-        "elderly_ratio": "vulnerability input",
-        "poverty_rate": "vulnerability input",
-        "heat_exposure": "vulnerability input and temperature exposure",
-        "vulnerability_score": "derived composite score",
-        "mean_ndvi": "passive environment component: higher is protective",
-        "mean_ndbi": "passive environment component: higher increases burden",
-        "mean_albedo": "passive environment component: higher is protective",
-        "environment_burden": "user-weightable passive environment objective indicator",
-    })
+    fields = [name for name in ("mean_ndvi", "mean_ndbi", "mean_albedo") if areas[name].notna().any()]
+    observed = demand.get("observed_indicators", original)
+    relationships = _input_relationships(observed.assign(
+        **{name: areas[name] for name in fields}, environment_burden=observed_burden,
+    ))
+    components = [name for name in fields if areas[name].nunique() > 1]
+    formulas = {
+        "mean_ndvi": "(NIR - red) / (NIR + red)",
+        "mean_ndbi": "(SWIR1 - NIR) / (SWIR1 + NIR)",
+        "mean_albedo": "broadband albedo proxy from blue, red, NIR, SWIR1, and SWIR2",
+    }
     summary = {
-        "status": "ready", "role": "optimization_indicator_when_confirmed_weight_is_positive",
+        "status": "ready" if fields else "unavailable",
         "available_tracts": {name: int(areas[name].notna().sum()) for name in fields},
-        "formulas": {
-            "mean_ndvi": "(NIR - red) / (NIR + red)",
-            "mean_ndbi": "(SWIR1 - NIR) / (SWIR1 + NIR)",
-            "mean_albedo": "broadband albedo proxy from blue, red, NIR, SWIR1, and SWIR2",
-            "environment_burden": "mean(percentile(NDBI), 1-percentile(NDVI), 1-percentile(albedo))",
-        },
-        "environment_burden": {
-            "minimum": float(areas["environment_burden"].min()),
-            "maximum": float(areas["environment_burden"].max()),
-            "median": float(areas["environment_burden"].median()),
-            "all_components_tracts": int((areas["environment_components_available"] == 3).sum()),
-            "direction": "higher_is_more_burdened",
-        },
-        "path_heat_exposure": "not_in_objective_without_real_route_geometry_for_each_demand_site_pair",
+        "formulas": {name: formulas[name] for name in fields},
+        "burden_components": components,
+        "burden_observed_zones": burden_observed_zones,
+        "demand_zones": len(areas),
+        "burden_imputed_zones": burden_imputed_zones,
+        "burden_imputation_value": float(observed_burden.median()) if burden_imputed_zones else None,
+        "burden_observed_share": observed_share,
+        "burden_low_coverage": observed_share < 0.5,
         "feature_relationships": relationships,
     }
     vulnerability = dict(ctx.get("vulnerability_analysis", {}))
-    vulnerability["diagnostic_correlation"] = relationships
+    if relationships:
+        vulnerability["diagnostic_correlation"] = relationships
     ctx.put("vulnerability_analysis", vulnerability)
     quality = ctx.get("quality", {})
     quality["built_environment"] = summary
     ctx.put("quality", quality)
-    ctx.put("demand", demand, provenance)
+    measured_provenance = provenance if fields else None
+    if measured_provenance:
+        measured_provenance = provenance.model_copy(update={
+            "record_count": int(areas[fields].notna().any(axis=1).sum()),
+            "notes": (f"{provenance.notes}; observed zones: {summary['available_tracts']}; "
+                      f"burden observed in {burden_observed_zones}/{len(areas)} zones; "
+                      f"median-filled zones: {burden_imputed_zones}"),
+        })
+    ctx.put("demand", demand, measured_provenance)
+    _preview_input(ctx, "tract", areas)
     ctx.put("built_environment", summary)
     return ToolResult(ok=True, tool="prepare_built_environment", handle="built_environment",
-                      provenance=provenance, summary=summary)
+                      provenance=measured_provenance, summary=summary)
 
 
 @registry.register("fetch_candidate_sites", "Fetch OSM candidate facilities inside the study boundary.",
@@ -646,14 +899,26 @@ def prepare_built_environment(
 def fetch_candidate_sites(ctx: Context, amenities: list[str], study_handle: str = "study") -> ToolResult:
     """Fetch candidate facility points for the requested OSM amenities."""
     study = ctx.get(study_handle)
+    task = ctx.get("task", None)
+    expanded_siting = bool(task and task.allow_hypothetical_sites and task.analysis_goal == "facility_siting")
     ctx.progress("Candidate facilities: querying OpenStreetMap", 0, 3, unit="stages")
-    with scoped_cache(study["cache_scope"]): candidates, error = fetch_candidates(study["boundary"], amenities)
-    if error: return ToolResult(ok=False, tool="fetch_candidate_sites", error=error)
+    with scoped_cache(study["cache_scope"]):
+        candidates, error = fetch_candidates(study["boundary"], amenities, check=ctx.check_cancelled, progress=ctx.progress)
+    if error:
+        if not (expanded_siting and error.kind == "not_found"):
+            return ToolResult(ok=False, tool="fetch_candidate_sites", error=error)
+        # A successful, empty lookup is different from a provider failure.
+        candidates = gpd.GeoDataFrame({"cand_id": pd.Series(dtype=str), "name": pd.Series(dtype=str)},
+                                       geometry=gpd.GeoSeries([], crs="EPSG:4326"), crs="EPSG:4326")
+    acquisition = candidates.attrs.get("osm_acquisition", {})
     ctx.progress("Candidate facilities: received candidate records", 1, 3, unit="stages")
     ctx.progress("Candidate facilities: checking access and opening hours", 2, 3, unit="stages")
     potential = len(candidates)
     candidates, access = _filter_candidate_access(candidates)
-    candidates, hours = _filter_candidate_hours(ctx, candidates)
+    if candidates.empty and expanded_siting:
+        hours = {"enabled": False, "potential_candidates": 0, "available_candidates": 0}
+    else:
+        candidates, hours = _filter_candidate_hours(ctx, candidates)
     capacity_summary = {
         "observed_capacity_sites": int(candidates.get(
             "capacity_observed_people", pd.Series(dtype=float)
@@ -671,20 +936,23 @@ def fetch_candidate_sites(ctx: Context, amenities: list[str], study_handle: str 
     ctx.put("quality", quality)
     prov = Provenance(
         source="OpenStreetMap candidate facilities, access, opening hours, and fee tags",
+        tier="cache" if acquisition.get("cache_parts") and not acquisition.get("live_parts") else "live",
         record_count=len(candidates),
         notes=(f"potential facilities: {potential}; retained: {len(candidates)}; "
                f"restricted access: {access['restricted_candidates']}; "
                f"fee required: {access['fee_required_candidates']}; "
                f"hours unknown: {hours.get('unknown_candidates', 0)}; "
                f"observed capacity: {capacity_summary['observed_capacity_sites']}; "
-               f"floor area proxy: {capacity_summary['relative_floor_area_proxy_sites']}"),
+               f"floor area proxy: {capacity_summary['relative_floor_area_proxy_sites']}; "
+               f"OSM acquisition: {acquisition}"),
     )
     ctx.put("candidates", candidates, prov)
+    _preview_input(ctx, "candidate", candidates)
     ctx.progress("Candidate facilities: ready", 3, 3, unit="stages")
     return ToolResult(ok=True, tool="fetch_candidate_sites", handle="candidates", provenance=prov,
                       summary={"candidates": len(candidates), "amenities": amenities,
                                "public_access": access, "operating_hours": hours,
-                               "capacity_evidence": capacity_summary})
+                               "capacity_evidence": capacity_summary, "osm_acquisition": acquisition})
 
 
 @registry.register("load_candidate_sites", "Load user-supplied candidate points from a CSV with latitude and longitude columns.",
@@ -695,9 +963,7 @@ def load_candidate_sites(ctx: Context, candidate_file: str | None) -> ToolResult
     if not candidate_file: raise ValueError("A candidate CSV file is required")
     path = Path(candidate_file)
     if not path.is_file(): raise ValueError(f"Candidate CSV not found: {path.name}")
-    frame = pd.read_csv(path); columns = {name.lower(): name for name in frame.columns}
-    lat = columns.get("latitude", columns.get("lat")); lon = columns.get("longitude", columns.get("lon", columns.get("lng")))
-    if not lat or not lon: raise ValueError("Candidate CSV must contain latitude/longitude or lat/lon columns")
+    frame, lat, lon = read_candidate_csv(path)
     if "cand_id" not in frame: frame["cand_id"] = [f"csv_{index + 1}" for index in range(len(frame))]
     candidates = gpd.GeoDataFrame(frame, geometry=gpd.points_from_xy(frame[lon], frame[lat]), crs="EPSG:4326")
     boundary = ctx.get("study")["boundary"].geometry.union_all()
@@ -710,15 +976,18 @@ def load_candidate_sites(ctx: Context, candidate_file: str | None) -> ToolResult
     quality = ctx.get("quality", {})
     quality["public_access"] = access
     ctx.put("quality", quality)
+    input_crs = str(frame["source_crs"].iat[0])[:80] if "source_crs" in frame else "EPSG:4326"
     prov = Provenance(
         source=f"User candidate CSV: {path.name}",
         record_count=len(candidates),
+        crs="EPSG:4326",
         notes=(f"potential facilities: {potential}; retained: {len(candidates)}; "
                f"restricted access: {access['restricted_candidates']}; "
                f"fee required: {access['fee_required_candidates']}; "
-               f"hours unknown: {hours.get('unknown_candidates', 0)}"),
+               f"hours unknown: {hours.get('unknown_candidates', 0)}; uploaded input CRS: {input_crs}"),
     )
     ctx.put("candidates", candidates, prov)
+    _preview_input(ctx, "candidate", candidates)
     return ToolResult(ok=True, tool="load_candidate_sites", handle="candidates", provenance=prov,
                       summary={"candidates": len(candidates), "source": path.name,
                                "public_access": access, "operating_hours": hours})
@@ -739,8 +1008,10 @@ def summarize_heat_exposure(ctx: Context, limit: int = 10) -> ToolResult:
     statistics = heat_analysis_chart(areas, chart_path)
     methods = areas.get("heat_exposure_method", pd.Series(dtype=str)).value_counts().to_dict()
     summary = {"top_tracts": hottest.to_dict("records"), "tracts_reviewed": len(areas),
+               "thermal": ctx.get("quality", {}).get("heat", {}),
                "statistics": statistics, "map": map_path, "analysis_chart": chart_path, "report": report_path}
     summary["evidence_basis"] = (
+        UTCI_AGGREGATION if task.heat_metric == "utci" else
         "Landsat 8/9 Collection 2 Level-2 land-surface temperature, population-weighted where "
         f"the configured population evidence was valid; recorded aggregation methods: {methods or 'not reported'}."
     )
@@ -775,11 +1046,14 @@ def build_travel_matrix(ctx: Context, demand_handle: str = "demand",
         raise ValueError("ORS routing requires a concrete study cache scope")
 
     configured_threshold = float(getattr(task, "threshold_minutes", cfg.get("threshold_minutes", 15.0)))
+    if (task and task.analysis_goal in {"minimum_facilities", "minimum_threshold"}
+            and "minimum_facilities" not in task.coverage_diagnostic_handles):
+        configured_threshold = float(cfg.get("ors_max_policy_threshold_minutes", 60))
     sensitivity_thresholds = list(getattr(task, "sensitivity_thresholds", []) or [])
     policy_minutes = max([configured_threshold, *map(float, sensitivity_thresholds)])
     reason = None
-    if requested and policy_minutes > cfg.get("ors_max_policy_threshold_minutes", 20):
-        reason = f"threshold {policy_minutes:g} minutes exceeds ORS policy limit"
+    if requested and policy_minutes > cfg.get("ors_max_policy_threshold_minutes", 60):
+        reason = f"threshold {policy_minutes:g} minutes exceeds local full-matrix threshold limit"
     elif requested and cfg.get("ors_city_only", False) and study.get("place_type", "city") not in {
         "city", "town", "municipality", "village"
     }:
@@ -992,7 +1266,8 @@ def optimize_sites(ctx: Context, n_facilities: int = 10, threshold_minutes: floa
         completed_points=completed_points,
         facility_capacities=capacities,
     )
-    value_weights = weights if isinstance(weights, ValueWeights) else (ValueWeights(**weights) if weights else None)
+    requested_weights = weights if isinstance(weights, ValueWeights) else (ValueWeights(**weights) if weights else None)
+    value_weights = applied_demand_coefficients(indicators, requested_weights) if requested_weights else None
     selected_alpha = None
     if equity_alpha is not None:
         selected_point = min(points, key=lambda point: (abs(point.alpha - equity_alpha), point.alpha))
@@ -1008,13 +1283,16 @@ def optimize_sites(ctx: Context, n_facilities: int = 10, threshold_minutes: floa
                               n_facilities, threshold_minutes, candidate_ids, "requested", value_weights,
                               optimization_cfg.get("solver_time_limit_s", 120),
                               coverage_target=coverage_target, coverage_mask=target_mask,
-                              facility_capacities=capacities)
+                              facility_capacities=capacities, cancel_check=ctx.check_cancelled,
+                              heartbeat=lambda: ctx.progress("Requested gradual coverage", 0, 1,
+                                  solve_time_limit_seconds=solver_time_limit))
         ctx.progress("Requested gradual coverage", 1, 1)
     reachable = matrix <= threshold_minutes
     max_tract_coverage = float(reachable[target_mask].any(axis=1).mean()) if target_mask.any() else 0.0
     nearest = np.min(matrix, axis=1) if len(reachable) else np.array([])
     target_nearest = nearest[target_mask] if len(nearest) else np.array([])
     minimum_full_threshold = float(target_nearest.max()) if len(target_nearest) and np.isfinite(target_nearest).all() else None
+    applied_weights = getattr(solution, "weights_used", None)
     diagnostics = {"requested_facilities": n_facilities, "candidate_count": candidate_count,
                    "coverage_target": coverage_target, "coverage_group": coverage_group,
                    "coverage_model": "linear_gradual_assignment",
@@ -1026,22 +1304,33 @@ def optimize_sites(ctx: Context, n_facilities: int = 10, threshold_minutes: floa
                    "pareto_completed_points": len(points),
                    "pareto_requested_points": 11,
                    "pareto_complete": len(points) == 11,
+                   "applied_weights": _public_objective_weights(applied_weights, demand),
+                   **({"socioeconomic": demand["socioeconomic"]} if demand.get("socioeconomic") else {}),
+                   "omitted_objective_indicators": [
+                       demand.get("socioeconomic", {}).get("indicator", name) if name == "poverty_rate" else name
+                       for name, value in requested_weights.model_dump().items()
+                       if value > 0 and not getattr(value_weights, name)
+                   ] if requested_weights and selected_alpha is None else [],
                    "final_solution_basis": ("efficiency_gini_frontier" if selected_alpha is not None
                                             else "confirmed_value_profile" if value_weights else "population_efficiency"),
                    "max_tract_coverage_at_threshold": max_tract_coverage,
                    "minimum_threshold_with_all_candidates": minimum_full_threshold}
     if solution.solver_status not in {"Optimal", "Feasible"}:
         ctx.put("constraint_diagnostics", diagnostics)
-        if coverage_target is not None and max_tract_coverage + 1e-9 < coverage_target:
+        timed_out = solution.solver_status != "Infeasible"
+        if timed_out:
+            hint = "Retry the same inputs or allow more solver time. Feasibility has not been established."
+        elif coverage_target is not None and max_tract_coverage + 1e-9 < coverage_target:
             hint = "Even all current candidates cannot meet the target at this threshold; increase the threshold or expand candidates."
-        else: hint = "Increase the facility budget or threshold, or relax the coverage target."
+        else: hint = "Review separately verified facility-count and travel-threshold alternatives; the coverage target is unchanged."
         analysis = {"solution": solution, "points": points, "frontier": non_dominated(points),
                     "n_facilities": n_facilities, "threshold_minutes": threshold_minutes,
                     "coverage_target": coverage_target, "diagnostics": diagnostics}
         ctx.put("analysis", analysis)
         return ToolResult(ok=False, tool="optimize_sites", summary=diagnostics,
-                          error=ToolError(kind="constraint_conflict",
-                                          message=f"The confirmed constraints are {solution.solver_status.lower()} under the current candidates and travel matrix.",
+                          error=ToolError(kind="timeout" if timed_out else "constraint_conflict",
+                                          message=("The requested coverage solve reached its time limit without a verified solution."
+                                                   if timed_out else "The confirmed constraints are infeasible under the current candidates and travel matrix."),
                                           hint=hint, retryable=False))
     selected = {candidate_id: index for index, candidate_id in enumerate(candidate_ids)}
     columns = [selected[candidate_id] for candidate_id in solution.selected_ids if candidate_id in selected]
@@ -1085,6 +1374,20 @@ def optimize_sites(ctx: Context, n_facilities: int = 10, threshold_minutes: floa
                                "covered_tract_ratio": covered_tract_ratio, "all_tract_ratio": all_tract_ratio,
                                "frontier_points": len(analysis["frontier"]), **diagnostics})
 
+@registry.register("plan_hypothetical_portfolio", "Post-paper extension: fixed-budget siting over existing and hypothetical locations, using approximate travel.")
+@_guard("plan_hypothetical_portfolio")
+def plan_hypothetical_portfolio(ctx: Context) -> ToolResult:
+    """Keep the original portfolio budget and population-coverage constraint."""
+    task = ctx.get("task")
+    if not task.allow_hypothetical_sites or task.analysis_goal != "facility_siting":
+        raise ValueError("Fixed-budget hypothetical planning requires explicit opt-in")
+    from oasis.services.hypothetical import plan_hypothetical_sites
+    summary = plan_hypothetical_sites(ctx, _coverage_mask(ctx.get("demand"), task.coverage_group),
+                                      _cfg(ctx, "optimization").get("solver_time_limit_s", 120))
+    ctx.put("hypothetical_coverage", summary)
+    return ToolResult(ok=True, tool="plan_hypothetical_portfolio", handle="hypothetical_coverage", summary=summary)
+
+
 @registry.register("find_minimum_facilities", "Use LSCP to find the minimum facility count for a fixed threshold and coverage target.",
                    {"threshold_minutes": {"type": "number"}, "coverage_target": {"type": "number"},
                     "coverage_group": {"type": "string", "enum": ["all", "vulnerable"]}})
@@ -1095,19 +1398,44 @@ def find_minimum_facilities(ctx: Context, threshold_minutes: float = 15,
     demand, candidates, travel = ctx.get("demand"), ctx.get("candidates"), ctx.get("travel")
     matrix, population, vulnerable, _ = _decision_inputs(demand, travel)
     candidate_ids = candidates["cand_id"].astype(str).tolist(); mask = _coverage_mask(demand, coverage_group, travel)
+    deadline = monotonic() + _cfg(ctx, "optimization").get("solver_time_limit_s", 120)
+    current = ctx.get("task", None)
+    siting_recovery = bool(current and current.analysis_goal == "facility_siting" and current.coverage_target is not None)
     ctx.progress("LSCP", 0, 1)
-    solution = solve_lscp(matrix, population, vulnerable,
-                          threshold_minutes, candidate_ids, coverage_target, mask,
-                          _cfg(ctx, "optimization").get("solver_time_limit_s", 120))
+    if siting_recovery:
+        capacities, _ = _candidate_capacities(candidates, current.facility_capacity)
+        solution = minimum_assignment_facilities(
+            matrix, population, vulnerable, threshold_minutes, candidate_ids, coverage_target, mask,
+            capacities, max(0, deadline - monotonic()), cancel_check=ctx.check_cancelled,
+            heartbeat=lambda: ctx.progress("Checking facility-count alternative", 0, 1),
+        )
+    else:
+        solution = solve_lscp(matrix, population, vulnerable,
+                              threshold_minutes, candidate_ids, coverage_target, mask,
+                              _cfg(ctx, "optimization").get("solver_time_limit_s", 120),
+                              cancel_check=ctx.check_cancelled,
+                              heartbeat=lambda: ctx.progress("LSCP", 0, 1))
     ctx.progress("LSCP", 1, 1)
     feasible = solution.solver_status in {"Optimal", "Feasible"}
-    current = ctx.get("task", None); minimum = len(solution.selected_ids) if feasible else None
+    minimum = len(solution.selected_ids) if solution.solver_status == "Optimal" else None
+    fixed_budget = (current.n_facilities if current and (
+        current.analysis_goal not in {"minimum_facilities", "minimum_threshold"}
+        or "minimum_threshold" in current.coverage_diagnostic_handles) else None)
     summary = {"feasible": feasible, "minimum_facilities": minimum,
-               "current_facilities": getattr(current, "n_facilities", None),
-               "facility_gap": (minimum - current.n_facilities if feasible and current else None),
+               "minimum_proven": solution.solver_status == "Optimal",
+               "feasible_facility_count": len(solution.selected_ids) if feasible else None,
+               "current_facilities": fixed_budget,
+               "facility_gap": (minimum - fixed_budget if minimum is not None and fixed_budget is not None else None),
                "threshold_minutes": threshold_minutes, "coverage_target": coverage_target,
                "coverage_group": coverage_group, "solver_status": solution.solver_status,
                "selected_ids": solution.selected_ids}
+    if siting_recovery:
+        summary.update(verified_for_siting=feasible, coverage_model="linear_gradual_assignment")
+    nearest = matrix.min(axis=1)
+    targeted = nearest[mask]
+    summary.update(target_demand_units=int(mask.sum()),
+                   uncovered_demand_units=int(((targeted >= threshold_minutes) if siting_recovery else (targeted > threshold_minutes)).sum()),
+                   candidate_count=len(candidate_ids))
     study = ctx.get("study", {})
     if feasible and study and "areas" in demand:
         out = Path(_cfg(ctx, "output").get("dir", "outputs_run")) / study["cache_scope"]
@@ -1117,6 +1445,49 @@ def find_minimum_facilities(ctx: Context, threshold_minutes: float = 15,
             study.get("boundary"), task=ctx.get("task", None),
         )
     ctx.put("minimum_facilities", {"solution": solution, **summary})
+    if current and current.allow_hypothetical_sites and current.analysis_goal == "minimum_facilities":
+        from oasis.services.hypothetical import plan_hypothetical_sites
+        ctx.put("hypothetical_coverage", plan_hypothetical_sites(ctx, mask, deadline - monotonic()))
+    # With no fixed budget, a failed time constraint needs a concrete alternative,
+    # not a threshold search under the unrelated siting default. First find the
+    # earliest achievable time with all candidates, then minimize sites at that time.
+    if (solution.solver_status == "Infeasible" and current
+            and not current.allow_hypothetical_sites
+            and current.analysis_goal == "minimum_facilities"
+            and "minimum_threshold" not in current.coverage_diagnostic_handles):
+        required = int(np.ceil(coverage_target * len(targeted) - 1e-9))
+        attainable = float(np.ceil(np.sort(targeted)[required - 1] * 10 - 1e-9) / 10) if required > 0 else 0.0
+        report = travel.get("routing_report") or {}
+        network = str(report.get("router", travel.get("router", ""))).startswith("ors")
+        pruned = any(int(mode.get("pruned_pairs", 0)) > 0 for mode in report.get("mode_reports", {}).values())
+        in_scope = not (network and pruned and attainable > float(report.get("policy_minutes", threshold_minutes)))
+        remaining = deadline - monotonic()
+        if np.isfinite(attainable) and in_scope and remaining > 0:
+            ctx.progress("Alternative coverage plan", 0, 1)
+            alternative_solution = solve_lscp(matrix, population, vulnerable, attainable, candidate_ids,
+                                              coverage_target, mask, remaining, cancel_check=ctx.check_cancelled,
+                                              heartbeat=lambda: ctx.progress("Alternative coverage plan", 0, 1))
+            alternative = {
+                "requested_threshold_minutes": threshold_minutes, "threshold_minutes": attainable,
+                "coverage_target": coverage_target, "coverage_group": coverage_group,
+                "accuracy": "network" if network else "approximate_haversine",
+                "feasible": alternative_solution.solver_status in {"Optimal", "Feasible"},
+                "minimum_facilities": len(alternative_solution.selected_ids) if alternative_solution.solver_status == "Optimal" else None,
+                "feasible_facility_count": len(alternative_solution.selected_ids),
+                "minimum_proven": alternative_solution.solver_status == "Optimal",
+                "selected_ids": alternative_solution.selected_ids,
+                "selected_sites": [{"id": str(row["cand_id"]), "name": str(row.get("name") or row["cand_id"])}
+                                   for _, row in candidates[candidates["cand_id"].astype(str).isin(alternative_solution.selected_ids)].iterrows()],
+                "interpretation": "Alternative: find the earliest supported threshold rounded up to 0.1 minute with unrestricted candidate count, then minimize facilities at that threshold. The requested threshold is unchanged.",
+            }
+            if alternative["feasible"] and study and "areas" in demand:
+                path = Path(_cfg(ctx, "output").get("dir", "outputs_run")) / study["cache_scope"] / "coverage_alternative_map.geojson"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                map_task = current.model_copy(update={"threshold_minutes": attainable, "n_facilities": len(alternative_solution.selected_ids)})
+                coverage_map(demand["areas"], candidates, alternative_solution, "heat_exposure", str(path), study.get("boundary"), task=map_task)
+                alternative["map"] = str(path)
+            ctx.put("coverage_alternative", alternative)
+            ctx.progress("Alternative coverage plan", 1, 1)
     return ToolResult(ok=True, tool="find_minimum_facilities", handle="minimum_facilities", summary=summary)
 
 
@@ -1132,23 +1503,49 @@ def find_minimum_threshold(ctx: Context, n_facilities: int = 10,
     candidate_ids = candidates["cand_id"].astype(str).tolist(); mask = _coverage_mask(demand, coverage_group, travel)
     optimization = _cfg(ctx, "optimization")
     search_diagnostics = {}
-    threshold, solution = minimum_coverage_threshold(
-        matrix, population, vulnerable, candidate_ids,
-        n_facilities, coverage_target, mask,
-        optimization.get("solver_time_limit_s", 120), ctx.progress,
-        total_time_limit_s=optimization.get("minimum_threshold_total_time_limit_s", 90),
-        search_diagnostics=search_diagnostics,
-        cancel_check=ctx.check_cancelled,
-    )
     current = ctx.get("task", None)
+    report = travel.get("routing_report") or {}
+    policy_limit = report.get("policy_minutes")
+    pruned = any(int(mode.get("pruned_pairs", 0)) > 0 for mode in report.get("mode_reports", {}).values())
+    siting_recovery = bool(current and current.analysis_goal == "facility_siting" and current.coverage_target is not None)
+    if siting_recovery:
+        capacities, _ = _candidate_capacities(candidates, current.facility_capacity)
+        threshold, solution, search_diagnostics = minimum_assignment_threshold(
+            matrix, population, vulnerable, candidate_ids, n_facilities, coverage_target, mask, capacities,
+            optimization.get("minimum_threshold_total_time_limit_s", 90),
+            policy_limit=policy_limit if pruned and str(report.get("router", travel.get("router", ""))).startswith("ors") else None,
+            cancel_check=ctx.check_cancelled, progress=ctx.progress,
+        )
+    else:
+        threshold, solution = minimum_coverage_threshold(
+            matrix, population, vulnerable, candidate_ids,
+            n_facilities, coverage_target, mask,
+            optimization.get("solver_time_limit_s", 120), ctx.progress,
+            total_time_limit_s=optimization.get("minimum_threshold_total_time_limit_s", 90),
+            search_diagnostics=search_diagnostics,
+            cancel_check=ctx.check_cancelled,
+        )
+    scope_limited = (str(report.get("router", travel.get("router", ""))).startswith("ors")
+                     and pruned and search_diagnostics.get("status") == "complete"
+                     and policy_limit is not None
+                     and (threshold is None or threshold > float(policy_limit)))
+    if scope_limited:
+        search_diagnostics["matrix_search_status"] = search_diagnostics.get("status")
+        search_diagnostics["status"] = "routing_scope_limited"
+    fixed_threshold = (current.threshold_minutes if current and (
+        current.analysis_goal not in {"minimum_facilities", "minimum_threshold"}
+        or "minimum_facilities" in current.coverage_diagnostic_handles) else None)
     summary = {"feasible": threshold is not None, "minimum_threshold_minutes": threshold,
-               "current_threshold_minutes": getattr(current, "threshold_minutes", None),
-               "threshold_gap_minutes": (threshold - current.threshold_minutes if threshold is not None and current else None),
+               "current_threshold_minutes": fixed_threshold,
+               "threshold_gap_minutes": (threshold - fixed_threshold if threshold is not None and fixed_threshold is not None else None),
+               "evaluated_up_to_minutes": policy_limit if scope_limited else None,
                "n_facilities": n_facilities, "coverage_target": coverage_target,
                "coverage_group": coverage_group,
                "search": search_diagnostics,
                "search_complete": search_diagnostics.get("status") == "complete",
                "selected_ids": solution.selected_ids if solution else []}
+    if siting_recovery:
+        summary.update(verified_for_siting=threshold is not None, coverage_model="linear_gradual_assignment")
     study = ctx.get("study", {})
     if solution and threshold is not None and study and "areas" in demand:
         out = Path(_cfg(ctx, "output").get("dir", "outputs_run")) / study["cache_scope"]
@@ -1236,6 +1633,7 @@ def _answer_result_query(ctx: Context, request, query_index: int) -> dict:
     }
     heat_methods = areas.get("heat_exposure_method", pd.Series(dtype=str)).value_counts().to_dict()
     heat_basis = (
+        UTCI_AGGREGATION if task.heat_metric == "utci" else
         "Landsat 8/9 Collection 2 Level-2 land-surface temperature, population-weighted where "
         f"the configured population evidence was valid; recorded aggregation methods: {heat_methods or 'not reported'}."
     )
@@ -1360,6 +1758,7 @@ def _answer_result_query(ctx: Context, request, query_index: int) -> dict:
         if metric == "coverage_gap" else
         vulnerability_formula
         if metric == "vulnerability" else
+        "E_i = mean_d(max_{h in d} UTCI_{c(i),h})" if task.heat_metric == "utci" else
         "E_i = sum_g(P_g LST_g) / sum_g(P_g)"
     )
     terms = {
@@ -1377,7 +1776,11 @@ def _answer_result_query(ctx: Context, request, query_index: int) -> dict:
             "I": "1 when no evaluated candidate is reachable inside the threshold",
         },
         "vulnerability": {"R": "within-study percentile normalization", "beta_k": "confirmed indicator weight"},
-        "heat_exposure": {"P_g": "population in sub-tract unit g", "LST_g": "Landsat land-surface temperature"},
+        "heat_exposure": (
+            {"c(i)": "native ERA5-HEAT cell assigned to the tract", "d": "day in the recorded aggregation time zone", "h": "hour"}
+            if task.heat_metric == "utci" else
+            {"P_g": "population in sub-tract unit g", "LST_g": "Landsat land-surface temperature"}
+        ),
     }[metric]
     source_fields = {
         "heat_exposure": ["demand.areas.heat_exposure", "demand.areas.heat_exposure_method"],
@@ -1509,6 +1912,7 @@ def run_sensitivity_analysis(
     value_weights = weights if isinstance(weights, ValueWeights) else (
         ValueWeights(**weights) if weights else None
     )
+    value_weights = applied_demand_coefficients(indicators, value_weights) if value_weights else None
     objective = (
         build_demand_weights(indicators, population, value_weights)
         if value_weights else population / max(population.sum(), 1)
@@ -1556,6 +1960,7 @@ def run_sensitivity_analysis(
         )
     summary = {
         "baseline": baseline,
+        "applied_weights": _public_objective_weights(value_weights, demand),
         "experiments": results,
         "experiment_count": len(results),
         "coverage_group": coverage_group,
@@ -1613,7 +2018,7 @@ def compare_value_profiles(
     scenario_solutions = []
     for index, name in enumerate(names):
         ctx.progress("Value-profile comparison", index, len(names), unit="profiles")
-        weights = ValueWeights(**configured[name]["weights"])
+        weights = applied_demand_coefficients(indicators, ValueWeights(**configured[name]["weights"]))
         objective = build_demand_weights(indicators, population, weights)
         solution = solve_mclp(
             matrix, objective, population, vulnerable, n_facilities,
@@ -1625,6 +2030,7 @@ def compare_value_profiles(
         scenario_solutions.append(solution)
         scenarios.append({
             "profile": name, "profile_label": configured[name].get("label", name),
+            "applied_weights": _public_objective_weights(weights, demand),
             "selected_ids": solution.selected_ids,
             "covered_population_ratio": solution.covered_ratio,
             "vulnerable_covered_ratio": solution.vulnerable_covered_ratio,
@@ -1702,6 +2108,9 @@ def generate_outputs(ctx: Context, output_dir: str | None = None, indicator: str
                 "minimum_valid_population_share", .8
             ),
             "vulnerability": ctx.get("vulnerability_analysis", {}),
+            "thermal": ctx.get("quality", {}).get("heat", {}),
+            "socioeconomic": demand.get("socioeconomic", {}),
+            "omitted_objective_indicators": analysis.get("diagnostics", {}).get("omitted_objective_indicators", []),
         },
     ), encoding="utf-8")
     ctx.progress("Outputs: registering artifacts", 3, 4, unit="artifacts")

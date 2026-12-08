@@ -8,6 +8,18 @@ import { taskFromDraft } from "../task/taskForm.mapper";
 afterEach(cleanup);
 
 describe("facility-siting analysis", () => {
+  it("shows a standalone fixed-budget hypothetical result without claiming a minimum count", () => {
+    const result = { task: taskFromDraft({ place_name: "Riverside", allow_hypothetical_sites: true }),
+      message: "Fixed-budget extension completed.", diagnostics: { hypothetical_coverage: {
+        planning_mode: "fixed_budget", facility_budget: 10, threshold_minutes: 10, coverage_target: .9,
+        feasible_facility_count: 10, existing_selected_count: 3, hypothetical_selected_count: 7, solver_status: "Optimal",
+      } } } as unknown as RunResult;
+    render(<AnalysisView result={result} />);
+    expect(screen.getByRole("heading", { name: "Hypothetical sites: post-paper extension" })).toBeInTheDocument();
+    expect(screen.getByText("Fixed-budget extension completed.")).toBeInTheDocument();
+    expect(screen.getByText(/confirmed budget, time, coverage requirement, and value weights are retained/)).toBeInTheDocument();
+    expect(screen.queryByText("No additional diagnostics were produced for this run.")).not.toBeInTheDocument();
+  });
   it("renders wide routing metadata as a contained two-column field/value table", () => {
     const result = {
       ok: true, paused: false, message: "done", task: taskFromDraft({ place_name: "Phoenix" }),
@@ -52,7 +64,9 @@ describe("facility-siting analysis", () => {
     const result = {
       ok: true, paused: false, message: "done", task: taskFromDraft({ place_name: "Phoenix" }),
       execution: { mode: "precise", phase: "precise", router_requested: "ors", router_used: "ors", accuracy: "network", status: "complete" },
-      diagnostics: { vulnerability_analysis: {
+      diagnostics: {
+        built_environment: { burden_observed_zones: 4, demand_zones: 38, burden_observed_share: 4 / 38, burden_imputed_zones: 34, burden_low_coverage: true },
+        vulnerability_analysis: {
         tract_count: 4, priority_tracts: 1, priority_definition: "top 25% of the active composite vulnerability score",
         active_scheme: "configured", normalization: "percentile",
         missingness: [{ indicator: "elderly_ratio", missing_count: 1, missing_percent: .25, strategy: "median" }],
@@ -68,7 +82,8 @@ describe("facility-siting analysis", () => {
     expect(screen.getByRole("heading", { name: "Vulnerability data quality and robustness" })).toBeInTheDocument();
     expect(screen.getByText("Feature correlation")).toBeInTheDocument();
     expect(screen.getByText("70.0%")).toBeInTheDocument();
-    expect(screen.getByText("Vulnerability, temperature, and built environment")).toBeInTheDocument();
+    expect(screen.getByText("Observed feature correlations")).toBeInTheDocument();
+    expect(screen.getByText("Low environmental coverage.").parentElement).toHaveTextContent("34 missing scores used the observed median");
     fireEvent.click(screen.getByText("Missingness, collinearity, and weight-scheme details"));
     expect(screen.getByText("Weight sensitivity")).toBeInTheDocument();
   });

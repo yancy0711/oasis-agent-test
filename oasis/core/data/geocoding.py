@@ -7,6 +7,8 @@ import re
 
 import geopandas as gpd
 import requests
+import httpx
+from oasis.core.http import cancellable_request
 from shapely.geometry import shape
 
 from oasis.core.cache import (
@@ -27,6 +29,10 @@ class AmbiguousPlaceError(ValueError):
         self.place_name, self.candidates = place_name, candidates
         names = "; ".join(row["display_name"] for row in candidates[:5])
         super().__init__(f"Ambiguous place '{place_name}'. Candidates: {names}")
+
+
+class OutsideUSBoundaryError(ValueError):
+    """The US boundary adapter found a place in another region."""
 
 
 def _compact(text: str) -> str:
@@ -113,9 +119,54 @@ def search_place_candidates(place_name: str, limit: int = 5) -> list[dict]:
     response.raise_for_status(); return response.json()
 
 
+@with_retry(max_retries=2)
+def international_boundary_candidates(place_name: str) -> list[dict]:
+    """Return supported administrative polygons when the US adapter cannot resolve a place."""
+    query = re.sub(r"\s*[,，]\s*", ", ", place_name.strip())
+    params = {**_candidate_params(query, 5), "q": query, "accept-language": "en", "polygon_threshold": 0.00003}
+    params.pop("countrycodes")
+    key = hashlib.sha256(json.dumps(params, sort_keys=True).encode()).hexdigest()[:20]
+    path = CACHE_DIR / "regional" / f"osm_search_{key}.json"
+    if path.is_file():
+        return json.loads(path.read_text(encoding="utf-8"))
+    response = requests.get(NOMINATIM_URL, params={**params, "namedetails": 1},
+                            headers={"User-Agent": "oasis-agent/0.1"}, timeout=(5, 20))
+    if response.status_code in RETRYABLE_STATUS:
+        raise TransientError(f"Nominatim {response.status_code}")
+    response.raise_for_status()
+    rows = _merge_candidates([
+        row for row in response.json()
+        if row.get("address", {}).get("country_code") not in {None, "", "us"}
+        and row.get("type") == "administrative"
+        and row.get("geojson", {}).get("type") in {"Polygon", "MultiPolygon"}
+        and row.get("addresstype") not in {"country", "continent"}
+    ])
+    if rows:
+        atomic_write_text(path, json.dumps(rows, ensure_ascii=False))
+    return rows
+
+
+def search_origin_candidates(query: str, limit: int = 5, *, countrycodes: str | None = None, viewbox: tuple | None = None, check=lambda: None) -> list[dict]:
+    """Try the supplied name, then US centre/center spelling in the same scope."""
+    if countrycodes == "us":
+        # Expand whole-place shorthand only; never rewrite street/landmark names.
+        alias = re.sub(r"[.\s]+", "", query).casefold()
+        query = {"la": "Los Angeles, California", "losangeles": "Los Angeles, California",
+                 "dc": "Washington, District of Columbia", "nyc": "New York City, New York"}.get(alias, query)
+    us_query = re.sub(r"\bcentres\b", "centers", query, flags=re.I)
+    us_query = re.sub(r"\bcentre\b", "center", us_query, flags=re.I)
+    for variant in dict.fromkeys((query, us_query)):
+        rows = _search_origin_candidates(variant, limit=limit, countrycodes=countrycodes,
+                                         viewbox=viewbox, check=check)
+        if rows:
+            return rows
+    return []
+
+
 @with_retry(max_retries=3)
-def search_origin_candidates(query: str, limit: int = 5) -> list[dict]:
+def _search_origin_candidates(query: str, limit: int = 5, *, countrycodes: str | None = None, viewbox: tuple | None = None, check=lambda: None) -> list[dict]:
     """Geocode an address or named point for an on-demand route origin."""
+    check()
     query = query.strip()
     if not query:
         raise ValueError("route origin must not be empty")
@@ -123,6 +174,11 @@ def search_origin_candidates(query: str, limit: int = 5) -> list[dict]:
         "q": query, "format": "jsonv2",
         "addressdetails": 1, "limit": limit,
     }
+    if countrycodes:
+        params["countrycodes"] = countrycodes
+    if viewbox is not None:
+        west, south, east, north = viewbox
+        params.update(viewbox=f"{west},{north},{east},{south}", bounded=1)
     key = hashlib.sha256(
         json.dumps({**params, "q": query.casefold()}, sort_keys=True).encode()
     ).hexdigest()[:16]
@@ -130,16 +186,19 @@ def search_origin_candidates(query: str, limit: int = 5) -> list[dict]:
     root.mkdir(parents=True, exist_ok=True)
     path = root / f"origin_{key}.json"
     if path.exists():
-        return json.loads(path.read_text(encoding="utf-8"))
-    response = requests.get(
-        NOMINATIM_URL, params=params,
-        headers={"User-Agent": "oasis-agent/0.1"}, timeout=30,
+        cached = json.loads(path.read_text(encoding="utf-8"))
+        if cached:
+            return cached
+    response = cancellable_request(
+        "GET", NOMINATIM_URL, params=params, check=check,
+        headers={"User-Agent": "oasis-agent/0.1"}, timeout=(5, 30),
     )
     if response.status_code in RETRYABLE_STATUS:
         raise TransientError(f"Nominatim {response.status_code}")
     response.raise_for_status()
     rows = response.json()
-    atomic_write_text(path, json.dumps(rows))
+    if rows:  # Do not persist empty landmark matches indefinitely.
+        atomic_write_text(path, json.dumps(rows))
     return rows
 
 
@@ -249,8 +308,9 @@ def resolve_origin_candidates(query: str, limit: int = 8) -> list[dict]:
 
 
 @with_retry(max_retries=3)
-def reverse_origin_address(latitude: float, longitude: float) -> dict:
+def reverse_origin_address(latitude: float, longitude: float, *, check=lambda: None) -> dict:
     """Return a cached county-level address for a resolved origin coordinate."""
+    check()
     params = {
         "lat": round(float(latitude), 6), "lon": round(float(longitude), 6),
         "format": "jsonv2", "addressdetails": 1, "zoom": 10,
@@ -261,9 +321,9 @@ def reverse_origin_address(latitude: float, longitude: float) -> dict:
     path = root / f"reverse_{key}.json"
     if path.exists():
         return json.loads(path.read_text(encoding="utf-8")).get("address", {})
-    response = requests.get(
-        NOMINATIM_REVERSE_URL, params=params,
-        headers={"User-Agent": "oasis-agent/0.1"}, timeout=30,
+    response = cancellable_request(
+        "GET", NOMINATIM_REVERSE_URL, params=params, check=check,
+        headers={"User-Agent": "oasis-agent/0.1"}, timeout=(5, 30),
     )
     if response.status_code in RETRYABLE_STATUS:
         raise TransientError(f"Nominatim {response.status_code}")
@@ -288,7 +348,7 @@ def _route_parent(row: dict) -> tuple[str | None, str | None]:
         return parent, state
     try:
         reverse = reverse_origin_address(float(latitude), float(longitude))
-    except (requests.RequestException, TransientError, ValueError, json.JSONDecodeError):
+    except (requests.RequestException, httpx.HTTPError, TransientError, ValueError, json.JSONDecodeError):
         return parent, state
     reverse_locality = next(
         (reverse.get(key) for key in ("city", "town", "municipality", "village") if reverse.get(key)),
@@ -334,7 +394,7 @@ def route_origin_options(
     if not context and not positional_hint and len(entity.split()) >= 2:
         try:
             boundary_rows = search_place_candidates(entity, limit=limit)
-        except (requests.RequestException, TransientError, ValueError, json.JSONDecodeError):
+        except (requests.RequestException, httpx.HTTPError, TransientError, ValueError, json.JSONDecodeError):
             # This optional exact-boundary probe must not block origin search.
             boundary_rows = []
         exact_administrative = [
@@ -449,7 +509,7 @@ def select_place_candidate(place_name: str, expect_level: int | None = None) -> 
     rows = [row for row in all_rows if row.get("geojson", {}).get("type") in {"Polygon", "MultiPolygon"}]
     us_rows = [row for row in rows if row.get("address", {}).get("country_code") == "us"]
     if rows and not us_rows:
-        raise ValueError(
+        raise OutsideUSBoundaryError(
             f"'{place_name}' resolved outside the United States. "
             "OASIS currently supports US city and county study areas only."
         )
@@ -457,12 +517,12 @@ def select_place_candidate(place_name: str, expect_level: int | None = None) -> 
     if not rows:
         try:
             unrestricted = search_origin_candidates(place_name, limit=5)
-        except (requests.RequestException, TransientError, ValueError, json.JSONDecodeError):
+        except (requests.RequestException, httpx.HTTPError, TransientError, ValueError, json.JSONDecodeError):
             unrestricted = []
         if unrestricted and not any(
             row.get("address", {}).get("country_code") == "us" for row in unrestricted
         ):
-            raise ValueError(
+            raise OutsideUSBoundaryError(
                 f"'{place_name}' resolved outside the United States. "
                 "OASIS currently supports US city and county study areas only."
             )

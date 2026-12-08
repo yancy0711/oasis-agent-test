@@ -1,8 +1,12 @@
 """FastAPI routes for the OASIS parsing, HITL, run, and artifact services."""
 from __future__ import annotations
 import os
-from fastapi import APIRouter, FastAPI, File, HTTPException, Request, UploadFile, status
-from fastapi.responses import FileResponse
+from typing import Literal
+import httpx
+import requests
+from fastapi import APIRouter, FastAPI, File, Form, HTTPException, Request, UploadFile, status
+from starlette.concurrency import run_in_threadpool
+from fastapi.responses import FileResponse, JSONResponse, Response
 
 from api.schemas import (ParseRequest, ParseResponse, PlaceConfirmRequest,
                          PlaceConfirmResponse, PlaceRequest, PlaceResolveResponse,
@@ -17,6 +21,8 @@ from api.schemas import (LlmConnectionRequest, LlmConnectionResponse,
 from api.schemas import StreetViewResponse
 from oasis.core.data.streetview import nearest_streetview
 from oasis.services.application import OasisService
+from oasis.core.cancellation import RunCancelled
+from api.cancellation import call_while_connected
 
 
 def create_app(service: OasisService | None = None) -> FastAPI:
@@ -26,14 +32,19 @@ def create_app(service: OasisService | None = None) -> FastAPI:
     router = APIRouter(prefix="/v1")
 
     @app.get("/health")
-    def health() -> dict:
+    async def health() -> dict:
         """Report process health without invoking external providers."""
         return {"status": "ok"}
 
     @router.get("/config", response_model=UiConfigResponse)
     def ui_config() -> dict:
         """Return presentation defaults and the browser-visible basemap key."""
+        from oasis.core.data.thermal import utci_paths
+        from oasis.core.data.era5_download import cds_configured
+
         cfg = app.state.service.cfg
+        local_utci = bool(utci_paths(cfg))
+        auto_utci = cds_configured()
         return {"optimization": cfg.get("optimization", {}),
                 "accessibility": {key: value for key, value in cfg.get("accessibility", {}).items()
                                   if key not in {"ors_base_url"}},
@@ -46,7 +57,10 @@ def create_app(service: OasisService | None = None) -> FastAPI:
                     "default_mode": cfg.get("execution", {}).get("default_mode", "auto"),
                 },
                 "value_profiles": app.state.service.profiles,
-                "carto_basemap_api_key": os.getenv("CARTO_BASEMAP_API_KEY", "").strip()}
+                "carto_basemap_api_key": os.getenv("CARTO_BASEMAP_API_KEY", "").strip(),
+                "sf_utci_configured": local_utci,
+                "utci_configured": local_utci or auto_utci,
+                "utci_auto_download": auto_utci}
 
     @router.get("/data-sources/status", response_model=DataSourceStatusResponse)
     def data_source_status(refresh: bool = False) -> dict:
@@ -111,7 +125,7 @@ def create_app(service: OasisService | None = None) -> FastAPI:
 
     @router.post("/places/resolve", response_model=PlaceResolveResponse)
     def resolve_place(request: PlaceRequest) -> dict:
-        """Resolve one US place into compact candidate metadata."""
+        """Resolve a study area into compact candidate metadata."""
         try: return app.state.service.resolve_place(request.place_name)
         except Exception as exc: raise HTTPException(422, str(exc)) from exc
 
@@ -138,10 +152,83 @@ def create_app(service: OasisService | None = None) -> FastAPI:
         except Exception as exc: raise HTTPException(422, str(exc)) from exc
 
     @router.post("/uploads", response_model=UploadResponse)
-    async def upload_candidates(file: UploadFile = File(...)) -> dict:
+    async def upload_candidates(file: UploadFile = File(...),
+                                coordinate_system: Literal["epsg", "gcj02"] = Form("epsg"),
+                                epsg: int = Form(4326, gt=0)) -> dict:
         """Upload one candidate CSV into backend-managed storage."""
-        try: return app.state.service.upload_candidates(file.filename or "candidates.csv", await file.read())
+        try:
+            return await run_in_threadpool(app.state.service.upload_candidates, file.filename or "candidates.csv",
+                                           await file.read(), coordinate_system, epsg)
         except ValueError as exc: raise HTTPException(422, str(exc)) from exc
+
+    @router.get("/regional-data")
+    def regional_data(place_name: str) -> dict:
+        try:
+            return app.state.service.regional_data(place_name)
+        except (requests.RequestException, OSError, ValueError) as exc:
+            raise HTTPException(422, f"Could not load regional demand data. {exc}") from exc
+
+    @router.get("/regional-data/download")
+    def download_regional_data(place_name: str, layer: Literal["demand", "boundary"] = "demand") -> Response:
+        try:
+            body = app.state.service.regional_demand_geojson(place_name, layer)
+        except (requests.RequestException, OSError, ValueError) as exc:
+            raise HTTPException(422, f"Could not load the regional {layer} layer. {exc}") from exc
+        return Response(body, media_type="application/geo+json",
+                        headers={"Content-Disposition": f'attachment; filename="regional-{layer}.geojson"'})
+
+    @router.post("/uploads/demand/shapefile")
+    async def read_demand_shapefile(files: list[UploadFile] = File(...)) -> dict:
+        from oasis.core.data.shapefile_upload import shapefile_geojson
+
+        if len(files) > 5:
+            raise HTTPException(422, "Choose one Shapefile ZIP or up to five matching components.")
+        parts = []
+        limit = 20 * 1024 * 1024
+        for file in files:
+            content = await file.read(limit + 1)
+            limit -= len(content)
+            if limit < 0:
+                raise HTTPException(413, "Demand files must total 20 MiB or less.")
+            parts.append((file.filename or "", content))
+        try:
+            return await run_in_threadpool(shapefile_geojson, parts)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @router.post("/uploads/demand/preview")
+    async def preview_demand(
+        file: UploadFile = File(...), epsg: int = Form(4326, gt=0),
+        coordinate_system: Literal["epsg", "gcj02"] = Form("epsg"),
+    ) -> dict:
+        from oasis.core.data.regional import reproject_demand_preview
+
+        content = await file.read(20 * 1024 * 1024 + 1)
+        if len(content) > 20 * 1024 * 1024:
+            raise HTTPException(413, "Demand GeoJSON must be 20 MiB or smaller.")
+        try:
+            return await run_in_threadpool(reproject_demand_preview, content, epsg, coordinate_system)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @router.post("/uploads/demand")
+    async def upload_demand(
+        file: UploadFile = File(...), place_name: str = Form(..., max_length=250),
+        id_field: str = Form(...), population_field: str = Form(...),
+        older_field: str = Form(""), epsg: int = Form(4326, gt=0),
+        year: int | None = Form(None, ge=1900, le=2100),
+        coordinate_system: Literal["epsg", "gcj02"] = Form("epsg"),
+    ) -> dict:
+        content = await file.read(20 * 1024 * 1024 + 1)
+        if len(content) > 20 * 1024 * 1024:
+            raise HTTPException(413, "Demand GeoJSON must be 20 MiB or smaller.")
+        try:
+            return await run_in_threadpool(
+                app.state.service.upload_demand, file.filename or "", content, place_name,
+                {"id": id_field, "population": population_field, "older": older_field}, epsg, year, coordinate_system,
+            )
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
 
     @router.post("/runs", response_model=RunAccepted, response_model_exclude_none=True,
                  status_code=status.HTTP_202_ACCEPTED)
@@ -179,30 +266,48 @@ def create_app(service: OasisService | None = None) -> FastAPI:
         except ValueError as exc: raise HTTPException(422, str(exc)) from exc
 
     @router.post("/runs/{run_id}/routes", response_model=PointRouteResponse)
-    def plan_point_route(run_id: str, request: PointRouteRequest) -> dict:
+    async def plan_point_route(run_id: str, request: PointRouteRequest, connection: Request) -> dict:
         """Plan a route from a user-selected point to the network-nearest selected candidate facility."""
         try:
-            return app.state.service.plan_point_route(
-                run_id, request.longitude, request.latitude, request.mode
+            return await call_while_connected(
+                connection, app.state.service.plan_point_route,
+                run_id, request.longitude, request.latitude, request.mode,
             )
         except KeyError as exc:
             raise HTTPException(404, str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
-        except RuntimeError as exc:
+        except RunCancelled as exc:
+            raise HTTPException(409, "Route request cancelled.") from exc
+        except (RuntimeError, httpx.HTTPError) as exc:
             raise HTTPException(503, str(exc)) from exc
 
     @router.post("/runs/{run_id}/routes/from-place", response_model=PointRouteResponse)
-    def plan_place_route(run_id: str, request: PlaceRouteRequest) -> dict:
+    async def plan_place_route(run_id: str, request: PlaceRouteRequest, connection: Request) -> dict:
         """Geocode an origin within the study area, then plan to the network-nearest site."""
         try:
-            return app.state.service.plan_place_route(run_id, request.query, request.mode)
+            return await call_while_connected(
+                connection, app.state.service.plan_place_route, run_id, request.query, request.mode,
+            )
         except KeyError as exc:
             raise HTTPException(404, str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
-        except RuntimeError as exc:
+        except RunCancelled as exc:
+            raise HTTPException(409, "Route request cancelled.") from exc
+        except (RuntimeError, httpx.HTTPError) as exc:
             raise HTTPException(503, str(exc)) from exc
+
+    @router.get("/runs/{run_id}/input-layers")
+    def run_input_layers(run_id: str, request: Request) -> Response:
+        try:
+            etag, payload = app.state.service.input_layers(run_id, request.headers.get("if-none-match"))
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        headers = {"ETag": etag, "Cache-Control": "private, no-cache"}
+        if payload is None:
+            return Response(status_code=304, headers=headers)
+        return JSONResponse(payload, headers=headers)
 
     @router.get("/runs/{run_id}/artifacts/{name}")
     def get_artifact(run_id: str, name: str) -> FileResponse:
@@ -216,6 +321,8 @@ def create_app(service: OasisService | None = None) -> FastAPI:
         )
 
     app.include_router(router)
+    from api.resident import create_resident_router
+    app.include_router(create_resident_router(app.state.service))
     return app
 
 

@@ -6,7 +6,7 @@ export interface CheckboxDropdownOption { value: string; label: string; group?: 
 interface CheckboxDropdownProps {
   ariaLabel: string; options: readonly CheckboxDropdownOption[]; selected: string[];
   summary: string; detail?: string; single?: boolean; searchable?: boolean; actions?: ReactNode; footer?: ReactNode;
-  emptyMessage?: string; portal?: boolean; shortcuts?: boolean;
+  emptyMessage?: ReactNode; portal?: boolean; shortcuts?: boolean;
   defaultOpen?: boolean;
   onChange: (selected: string[]) => void;
 }
@@ -65,6 +65,6 @@ export function CheckboxDropdown({ ariaLabel, options, selected, summary, detail
   </div>;
   return <div ref={rootRef} className={`checkbox-dropdown${open ? " is-open" : ""}`}>
     <button type="button" className="checkbox-dropdown__trigger" aria-label={ariaLabel} aria-haspopup="listbox" aria-expanded={open} onClick={() => setOpen((value) => !value)}><span><strong>{summary}</strong>{detail && <small>{detail}</small>}</span><i aria-hidden="true" /></button>
-    {open && (portal ? createPortal(menu, document.body) : menu)}
+    {open && (portal ? createPortal(menu, rootRef.current?.closest("dialog") ?? document.body) : menu)}
   </div>;
 }

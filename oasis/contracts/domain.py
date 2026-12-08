@@ -88,7 +88,8 @@ class Ambiguity(BaseModel):
 
 class TaskSpec(BaseModel):
     """Structured, human-confirmable task extracted from natural language."""
-    place_name: str = Field("", description="One human-confirmed geocodable US city or county")
+    place_name: str = Field("", description="One human-confirmed study area")
+    demand_upload_id: str | None = Field(None, pattern=r"^[0-9a-f]{32}$")
     place_names: list[str] = Field(
         default_factory=list, max_length=5,
         description="All city or county names extracted from the request; one must be confirmed per run",
@@ -98,7 +99,11 @@ class TaskSpec(BaseModel):
                            "minimum_threshold", "reachability_review", "scenario_comparison",
                            "sensitivity_analysis"] = "facility_siting"
     candidate_source: Literal["osm", "csv"] = "osm"
+    heat_metric: Literal["landsat_lst", "utci"] = "landsat_lst"
     candidate_file: str | None = None
+    allow_hypothetical_sites: bool = Field(
+        False, description="Explicit opt-in post-paper extension for fixed-budget siting or fixed-threshold minimum-facility planning. Adds tract-centroid hypothetical sites; uses approximate travel, not verified venues or network coverage.",
+    )
     mobility_scenario: MobilityScenario = "walking"
     recommended_mobility_scenario: MobilityScenario | None = None
     recommended_value_profile: str | None = None
@@ -106,6 +111,10 @@ class TaskSpec(BaseModel):
     operating_window: OperatingWindow | None = None
     n_facilities: int = Field(10, ge=1, le=100)
     threshold_minutes: float = Field(15.0, gt=0)
+    diagnostic_fixed_inputs: list[Literal["n_facilities", "threshold_minutes"]] | None = Field(
+        None, max_length=2,
+        description="For coverage diagnostics, only inputs explicitly fixed by the user. A question asking how many facilities fixes threshold_minutes, not n_facilities; a minimum-time question fixes n_facilities. Include both only when both constraints were supplied. Defaults are not fixed inputs. Use [] if neither is known. Null preserves legacy single-question behavior.",
+    )
     facility_capacity: float | None = Field(
         None, gt=0, description="Optional people served per selected facility"
     )
@@ -159,11 +168,29 @@ class TaskSpec(BaseModel):
     def _compatible_optimization_controls(self) -> "TaskSpec":
         if self.equity_alpha is not None and self.coverage_target is not None:
             raise ValueError("equity_alpha cannot be combined with a hard coverage_target")
+        if self.allow_hypothetical_sites:
+            if not (self.analysis_goal == "facility_siting" or (
+                    self.analysis_goal == "minimum_facilities" and self.coverage_diagnostic_handles == ("minimum_facilities",))):
+                raise ValueError("Hypothetical sites support fixed-budget siting or a fixed-threshold minimum-facility question")
+            if self.mobility_scenario == "walk_drive_equity" or self.operating_window or self.facility_capacity or self.regional_requirements or self.equity_alpha is not None or self.result_queries:
+                raise ValueError("Hypothetical sites currently support a single travel mode without capacity, operating-window, regional, Pareto-alpha, or extra ranking constraints")
         return self
 
     def is_complete(self) -> bool:
         """Return whether all human value judgments have been supplied."""
         return self.analysis_goal != "facility_siting" or self.weights is not None
+
+    @property
+    def coverage_diagnostic_handles(self) -> tuple[str, ...]:
+        fixed = self.diagnostic_fixed_inputs
+        if fixed is None:
+            fixed = ["threshold_minutes"] if self.analysis_goal == "minimum_facilities" else ["n_facilities"]
+        handles = []
+        if "threshold_minutes" in fixed:
+            handles.append("minimum_facilities")
+        if "n_facilities" in fixed:
+            handles.append("minimum_threshold")
+        return tuple(handles)
 
 
 RoutingMode = Literal["quick", "precise", "auto"]
@@ -288,3 +315,4 @@ class RecoveryProposal(BaseModel):
     diagnosis: str
     question: str
     suggested_changes: dict[str, Any] = Field(default_factory=dict)
+    alternatives: list[dict[str, Any]] = Field(default_factory=list)
