@@ -625,6 +625,10 @@ def prepare_demand(ctx: Context, study_handle: str = "study", start_date: str = 
         }
     quality["heat"]["thermal_layers"] = thermal_layers
     points, population = centroids(areas).reset_index(drop=True), areas["total_population"].to_numpy(float)
+    if regional_demand:
+        polygons = areas.geometry.to_crs(points.crs).reset_index(drop=True)
+        outside = ~points.geometry.covered_by(polygons)
+        points.loc[outside, "geometry"] = polygons.loc[outside].representative_point()
     if "no_vehicle_ratio" not in areas:
         areas["no_vehicle_ratio"] = np.nan
     vehicle_missing = int(areas["no_vehicle_ratio"].isna().sum())

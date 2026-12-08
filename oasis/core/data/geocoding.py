@@ -129,7 +129,7 @@ def international_boundary_candidates(place_name: str) -> list[dict]:
     path = CACHE_DIR / "regional" / f"osm_search_{key}.json"
     if path.is_file():
         return json.loads(path.read_text(encoding="utf-8"))
-    response = requests.get(NOMINATIM_URL, params=params,
+    response = requests.get(NOMINATIM_URL, params={**params, "namedetails": 1},
                             headers={"User-Agent": "oasis-agent/0.1"}, timeout=(5, 20))
     if response.status_code in RETRYABLE_STATUS:
         raise TransientError(f"Nominatim {response.status_code}")

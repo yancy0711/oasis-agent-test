@@ -1,4 +1,4 @@
-"""Nanshan district boundary and gridded WorldPop demand."""
+"""Nanshan census demand and WorldPop population helpers."""
 from __future__ import annotations
 
 import json
@@ -12,27 +12,37 @@ from shapely import make_valid, union_all
 from shapely.geometry import box, mapping, shape
 
 from oasis.core.cache import CACHE_DIR, atomic_write_text
+from oasis.core.data.administrative import subdistricts
 
 NAME = "Nanshan District, Shenzhen, China"
 YEAR = 2022
-GRID_M = 3000
-BOUNDARY_URL = "https://www.openstreetmap.org/relation/5664195"
+RELATION = 5664195
+BOUNDARY_URL = f"https://www.openstreetmap.org/relation/{RELATION}"
 SOURCE = "OpenStreetMap boundary + WorldPop Global2 R2025A"
 SOURCE_URL = "https://api.worldpop.org/v3/about"
-NOTES = f"{BOUNDARY_URL}; {GRID_M / 1000:g} km projected grid clipped to the district; WorldPop 100 m estimated population and age 65+"
-_CACHE = f"nanshan_osm_worldpop_r2025a_{YEAR}_{GRID_M}.json"
-_LOCK = Lock()
+CENSUS_YEAR = 2020
+CENSUS_SOURCE = "Shenzhen 2020 Population Census and OpenStreetMap subdistricts"
+CENSUS_URL = "https://tjj.sz.gov.cn/attachment/1/1540/1540105/10688160.pdf"
+# Yearbook Table 1-1 population and Table 3-2 age 65+ counts for Nanshan.
+_CENSUS = {
+    "南头街道": (238_956, 12_218), "南山街道": (332_222, 14_057),
+    "沙河街道": (165_707, 10_614), "蛇口街道": (151_687, 7_639),
+    "招商街道": (131_962, 8_525), "粤海街道": (240_224, 13_108),
+    "桃源街道": (247_503, 9_870), "西丽街道": (287_565, 7_466),
+}
+NOTES = (f"Eight street-level subdistricts from {BOUNDARY_URL}; "
+         "2020 census population and age 65+ matched by subdistrict name to current OpenStreetMap polygons.")
 _BOUNDARY_LOCK = Lock()
 
 
 def _boundary():
     response = requests.get("https://nominatim.openstreetmap.org/lookup", params={
-        "osm_ids": "R5664195", "format": "jsonv2", "polygon_geojson": 1,
+        "osm_ids": f"R{RELATION}", "format": "jsonv2", "polygon_geojson": 1,
         "polygon_threshold": 0.00003, "addressdetails": 1,
     }, headers={"User-Agent": "oasis-agent/0.1"}, timeout=(5, 15))
     response.raise_for_status()
     rows = response.json()
-    if len(rows) != 1 or str(rows[0].get("osm_id")) != "5664195":
+    if len(rows) != 1 or str(rows[0].get("osm_id")) != str(RELATION):
         raise ValueError("The registered Nanshan polygon was unavailable from OpenStreetMap.")
     geometry = make_valid(shape(rows[0]["geojson"]))
     if geometry.is_empty or geometry.geom_type not in {"Polygon", "MultiPolygon"}:
@@ -43,7 +53,7 @@ def _boundary():
     return geometry
 
 
-def _zones(boundary, grid_m=GRID_M, *, crs=None):
+def _zones(boundary, grid_m, *, crs=None):
     series = gpd.GeoSeries([boundary], crs=4326)
     crs = crs or series.estimate_utm_crs()
     projected = series.to_crs(crs).iat[0]
@@ -91,12 +101,10 @@ def _population(zones: gpd.GeoDataFrame) -> tuple[list[float], list[float]]:
 
 def nanshan_boundary(*, cached_only: bool = False):
     folder = CACHE_DIR / "regional"
-    path = folder / "nanshan_osm_5664195.geojson"
+    path = folder / f"nanshan_osm_{RELATION}.geojson"
     with _BOUNDARY_LOCK:
         if path.is_file():
             return shape(json.loads(path.read_text(encoding="utf-8")))
-        if (folder / _CACHE).is_file():
-            return shape(json.loads((folder / _CACHE).read_text(encoding="utf-8"))["boundary"])
         if cached_only:
             return None
         boundary = _boundary()
@@ -105,21 +113,8 @@ def nanshan_boundary(*, cached_only: bool = False):
 
 
 def nanshan_data() -> tuple[gpd.GeoDataFrame, gpd.GeoDataFrame]:
-    """Refresh the regional dataset together so a partial estimate cannot enter a run."""
-    path = CACHE_DIR / "regional" / _CACHE
-    with _LOCK:
-        if path.is_file():
-            cached = json.loads(path.read_text(encoding="utf-8"))
-        else:
-            boundary = nanshan_boundary()
-            zones = _zones(boundary, crs=32649)
-            totals, older = _population(zones)
-            zones["total_population"], zones["elderly_population"] = totals, older
-            zones = zones.loc[zones["total_population"].gt(0)].copy()
-            if zones.empty:
-                raise ValueError("WorldPop returned no populated demand zones for Nanshan.")
-            cached = {"boundary": mapping(boundary), "zones": json.loads(zones.to_json(drop_id=True))}
-            atomic_write_text(path, json.dumps(cached, ensure_ascii=False))
-    frame = gpd.GeoDataFrame.from_features(cached["zones"]["features"], crs=4326)
-    frame["elderly_population"] = frame["elderly_population"].astype(float)
-    return gpd.GeoDataFrame(geometry=[shape(cached["boundary"])], crs=4326), frame
+    """Match the complete census roster to live administrative polygons."""
+    boundary = nanshan_boundary()
+    frame = subdistricts(RELATION, boundary, CACHE_DIR / "regional", expected=set(_CENSUS))
+    frame["total_population"], frame["elderly_population"] = zip(*frame.zone_name.map(_CENSUS))
+    return gpd.GeoDataFrame(geometry=[boundary], crs=4326), frame

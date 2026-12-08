@@ -1,12 +1,13 @@
 import { useWorkspacePreferences } from "../../app/WorkspacePreferences";
 import { useCallback, useRef, useState, type FormEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
-import type { DemandUpload, PlaceResolveResponse, RouteOriginCandidate, RoutingMode, TaskSpec } from "../../api/models";
+import type { DemandUpload, PlaceResolveResponse, RouteOriginCandidate, RoutingMode, StudyInputLayers, TaskSpec } from "../../api/models";
 import type { RequestDisposition } from "../../api/models";
 import { getConfig, getRegionalCensus, getStudyBoundary, getStudyInputLayers, reverseRouteOrigin, searchRouteOrigin } from "../../api/client";
 import { configKeys } from "../../api/queryKeys";
 import { Workbench, type WorkspaceTab } from "../../app/Workbench";
 import { WorkspaceIcon } from "../../app/WorkspaceIcon";
+import { LoadingText } from "../../components/LoadingText";
 import { useAppStore } from "../../store/appStore";
 import { useStartRun, useStopActiveRun } from "../run/run.mutations";
 import { isTerminalRun, visibleResult } from "../run/run.selectors";
@@ -59,6 +60,11 @@ export function TaskWorkspace() {
   const [routeOriginCandidates, setRouteOriginCandidates] = useState<RouteOriginCandidate[]>([]);
   const [placeNameOptions, setPlaceNameOptions] = useState<string[]>([]);
   const [demandUpload, setDemandUpload] = useState<DemandUpload | null>(null);
+  const [demandPreview, setDemandPreview] = useState<StudyInputLayers["tract"]>();
+  const previewDemand = useCallback((geometry: StudyInputLayers["tract"] | null) => {
+    setDemandPreview(geometry ?? undefined);
+    if (geometry) useAppStore.getState().setStudyLayerVisibility("demand", true);
+  }, []);
   const [candidateCrs, setCandidateCrs] = useState("4326");
   const [candidateEpsg, setCandidateEpsg] = useState("");
   const [candidateCrsError, setCandidateCrsError] = useState("");
@@ -105,6 +111,9 @@ export function TaskWorkspace() {
     : socioeconomicIndicator === "deprivation_index" ? "Relative deprivation (GRDI)"
     : regionalPlace ? "Socioeconomic data unavailable" : undefined;
   const waitingForPopulation = Boolean(regionalPlace && !regionalData && !regionalQuery.isError);
+  const areaLoading = waitingForPopulation ? "Loading demand area" : (
+    resolveMutation.isPending || confirmMutation.isPending ? "Loading study boundary" : null
+  );
   const boundaryQuery = useQuery({
     queryKey: ["regional-boundary", regionalPlace],
     queryFn: ({ signal }) => getStudyBoundary(regionalPlace!, signal),
@@ -325,7 +334,7 @@ export function TaskWorkspace() {
     } : current);
   }
 
-  function confirmDemand(data: DemandUpload, showData = true) {
+  function confirmDemand(data: DemandUpload, openSetup = true) {
     setDemandUpload(data);
     setResolution(null);
     setPlaceNameOptions([]);
@@ -339,10 +348,10 @@ export function TaskWorkspace() {
         ambiguities: draft.ambiguities?.filter((item) => item.field !== "place_names") };
     });
     resolveMutation.reset();
-    if (showData) {
+    if (openSetup) {
       setIntentError("");
       setDecision({ disposition: "full_analysis", reason: t("The confirmed upload supplies the study boundary and population."), alternative: "" });
-      setTab("Data");
+      setTab("Setup");
     }
   }
 
@@ -630,14 +639,14 @@ export function TaskWorkspace() {
   return <Workbench activeTab={tab} onTabChange={setTab} onResult={showResults} place={task?.place_name} taskPending={interpreting || parseMutation.isPending}
     connection={configQuery.isError ? "unavailable" : configQuery.isSuccess ? "connected" : "connecting"}
     utciConfigured={configQuery.data?.utci_configured ?? configQuery.data?.sf_utci_configured}
-    inputLayers={{
-      boundary: (matchingArea ? liveInputs.data?.boundary : undefined) ?? selectedDemand?.boundary ?? confirmedPlace?.boundary ?? boundaryQuery.data
+    inputLayers={demandPreview ? { tract: demandPreview } : {
+      boundary: selectedDemand?.boundary ?? (matchingArea ? liveInputs.data?.boundary : undefined) ?? confirmedPlace?.boundary ?? boundaryQuery.data
         ?? resolution?.preview_boundary ?? undefined,
-      tract: (matchingArea ? liveInputs.data?.tract : undefined) ?? regionalData?.geometry,
+      tract: regionalData?.geometry ?? (matchingArea ? liveInputs.data?.tract : undefined),
       candidate: matchingRun ? liveInputs.data?.candidate : undefined,
     }}
     uploadedRun={matchingRun && snapshot?.task.candidate_source === "csv"}
-    previewDraft={Boolean(snapshot && !matchingRun)}
+    previewDraft={Boolean(demandPreview || regionalData || (snapshot && !matchingRun))}
     populationLayer={regionalData ? <div>
       {selectedDemand ? <span>{selectedDemand.filename}</span> : regionalQuery.data && <>
         <a href={regionalQuery.data.source_url} target="_blank" rel="noreferrer">{regionalQuery.data.source}</a>
@@ -661,14 +670,16 @@ export function TaskWorkspace() {
       </small>}
       <small>{t("Household vehicle availability is unavailable for this layer.")}</small>
     </div> : regionalPlace ? <div>
-      <small>{t(waitingForPopulation ? "Checking regional population and boundaries…" : regionalDataHelp)}</small>
+      {areaLoading
+        ? <small role="status"><LoadingText>{t(areaLoading)}</LoadingText></small>
+        : <small>{t(regionalDataHelp)}</small>}
       {(confirmedPlace?.boundary || boundaryQuery.data) && <a href={`/api/v1/regional-data/download?layer=boundary&place_name=${encodeURIComponent(regionalPlace)}`} download>{t("Download study boundary")}</a>}
       {regionalQuery.error && <><small role="alert">{regionalQuery.error.message}</small>
         <button type="button" className="button--secondary" onClick={() => void regionalQuery.refetch()}>{t("Retry data check")}</button></>}
-    </div> : undefined}
+    </div> : areaLoading ? <small role="status"><LoadingText>{t(areaLoading)}</LoadingText></small> : undefined}
     settings={<LlmSettings defaults={configQuery.data?.agent as Record<string, unknown> | undefined} />}
     onUpload={(file) => void upload(file, candidateSourceCrs)}
-    onDemandDrop={(file) => demandControl.current?.openFile(file)}
+    onDemandDrop={(files) => demandControl.current?.openFiles(files)}
     uploadPending={uploadMutation.isPending}
     upload={<section className="workbench-upload-card">
       <h3><WorkspaceIcon name="upload" />{t("Use your own data")}</h3>
@@ -689,6 +700,7 @@ export function TaskWorkspace() {
       {uploadMutation.isError && <p className="error" role="alert">{uploadMutation.error.message}</p>}
       {candidateCrsError && <p className="error" role="alert">{candidateCrsError}</p>}
       <RegionalDataUpload ref={demandControl} place={task?.place_name} active={selectedDemand}
+        onPreview={previewDemand}
         onConfirm={confirmDemand} onRemove={removeDemandUpload} />
     </section>}
     chat={(runActivity, showUpload) =>
@@ -793,7 +805,7 @@ export function TaskWorkspace() {
           <button type="button" className="button--secondary" onClick={() => setTab("Data")}>{t("Upload demand data")}</button>
         </div>
       )}
-      {waitingForPopulation && <p role="status">{t("Checking regional population and boundaries…")}</p>}
+      {areaLoading && <p role="status"><LoadingText>{t(areaLoading)}</LoadingText></p>}
 
       {task && (
         <TaskForm

@@ -74,6 +74,24 @@ export async function uploadDemand(form: FormData): Promise<DemandUpload> {
   return response.json() as Promise<DemandUpload>;
 }
 
+export async function previewDemandGeometry(file: File, crs: string, epsg: string, signal: AbortSignal): Promise<GeoJSON.FeatureCollection> {
+  const form = new FormData();
+  form.set("file", file);
+  form.set("coordinate_system", crs);
+  if (crs === "epsg") form.set("epsg", epsg);
+  const response = await fetch("/api/v1/uploads/demand/preview", { method: "POST", body: form, signal });
+  if (!response.ok) throw apiError(await readErrorBody(response), "Could not preview the demand polygons.");
+  return response.json();
+}
+
+export async function readDemandShapefile(files: File[]): Promise<{ geometry: GeoJSON.FeatureCollection; epsg: number | null }> {
+  const form = new FormData();
+  for (const file of files) form.append("files", file);
+  const response = await fetch("/api/v1/uploads/demand/shapefile", { method: "POST", body: form });
+  if (!response.ok) throw apiError(await readErrorBody(response), "Could not read the Shapefile.");
+  return response.json();
+}
+
 export interface StreetViewResult {
   available: boolean;
   status: "available" | "no_image" | "not_configured" | "error";

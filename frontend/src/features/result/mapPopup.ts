@@ -86,7 +86,12 @@ export function popupContent(
   heading.textContent = String(properties.name ?? (paretoSite ? "Pareto preview site" : route
     ? `Route to ${properties.destination_name ?? properties.destination_id ?? "selected candidate facility"}`
     : properties.layer_kind === "boundary" ? "Study boundary"
-      : candidate ? "Candidate facility" : `Demand zone ${properties.GEOID ?? ""}`.trim()));
+      : candidate ? "Candidate facility" : properties.zone_name ?? `Demand zone ${properties.GEOID ?? ""}`.trim()));
+  const latinName = properties.zone_name_latin ?? properties["name:en"];
+  if (typeof latinName === "string" && latinName.trim()
+    && latinName.trim().toLowerCase() !== heading.textContent.trim().toLowerCase()) {
+    heading.textContent += ` · ${latinName.trim()}`;
+  }
   root.append(heading);
   const rows = paretoSite ? [
     ["Candidate ID", properties.candidate_id], ["Preview alpha", properties.alpha],

@@ -9,6 +9,7 @@ from threading import Lock
 from email.utils import parsedate_to_datetime
 from urllib.parse import urlparse
 import httpx
+import requests
 from oasis.core.http import cancellable_request
 
 DEFAULT_ENDPOINTS = ["https://overpass.private.coffee/api/interpreter", "https://overpass-api.de/api/interpreter"]
@@ -59,7 +60,7 @@ def _rate_limit_delay(endpoint, response, headers, check):
     return delay
 
 
-def _fetch_payload(endpoints, query, key, timeout, check):
+def _fetch_payload(endpoints, query, key, timeout, check, *, method="POST"):
     if not _QUERY_LOCK.acquire(blocking=False):
         raise OverpassUnavailable("Another OpenStreetMap lookup is finishing. Stop and reset the current request, then retry.")
     try:
@@ -86,8 +87,14 @@ def _fetch_payload(endpoints, query, key, timeout, check):
                 continue
             started = time.monotonic()
             try:
-                response = cancellable_request("POST", endpoint, data={"data": query}, headers=request_headers,
-                                               timeout=(5, timeout), check=check)
+                if method == "GET":
+                    request_headers["Accept"] = "*/*"
+                    response = requests.get(endpoint, params={"data": query}, headers=request_headers,
+                                            timeout=(5, timeout))
+                    check()
+                else:
+                    response = cancellable_request("POST", endpoint, data={"data": query}, headers=request_headers,
+                                                   timeout=(5, timeout), check=check)
                 response.raise_for_status()
                 payload = response.json()
                 error = payload_error(payload)
@@ -99,7 +106,7 @@ def _fetch_payload(endpoints, query, key, timeout, check):
                 log.info("Overpass query=%s host=%s status=%s elapsed=%.1fs connect=5s read=%ss", key,
                          urlparse(endpoint).hostname, response.status_code, time.monotonic() - started, timeout)
                 return payload
-            except (httpx.HTTPError, ValueError) as exc:
+            except (httpx.HTTPError, requests.RequestException, ValueError) as exc:
                 response = getattr(exc, "response", None)
                 code = response.status_code if response is not None else type(exc).__name__
                 if isinstance(exc, ValueError):

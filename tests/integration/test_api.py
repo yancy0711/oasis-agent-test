@@ -76,7 +76,8 @@ class FakeService:
                 "display_name": "Phoenix, Maricopa County, Arizona, USA",
                 "place_type": "city", "label": "Phoenix (city)", "query": "Phoenix"}
 
-    def upload_candidates(self, filename: str, content: bytes) -> dict:
+    def upload_candidates(self, filename: str, content: bytes,
+                          coordinate_system: str = "epsg", epsg: int = 4326) -> dict:
         """Return an opaque upload ID while retaining no file."""
         self.calls.append(("upload", filename, content))
         if not filename.endswith(".csv"): raise ValueError("Candidate upload must be a CSV")

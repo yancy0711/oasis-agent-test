@@ -1,29 +1,20 @@
 # Local Docker deployment and Mac migration
 
-This guide runs the current web application on one machine. It keeps the existing research model and resident workflow separate. Docker packages the application; live LLM, geocoding, Overpass, Census, imagery, and ORS availability still depend on their providers and network.
+This guide runs the web application on one machine. Docker packages the planning and resident workflows. Live model, geocoding, Overpass, Census, imagery, and routing services still depend on provider availability from the backend network.
 
-## 1. Save this version from Windows
+## 1. Verify the application checkout on Windows
 
-The web application branch is `ui/visual-polish`. Review changes before staging:
+Run the checks from the checkout you intend to test. Review the branch and the paths it changes relative to the application baseline.
 
 ```powershell
-Set-Location 'D:\Research\ACM SIGSPATIAL\oasis-agent'
 git branch --show-current
 git status --short
 git diff --check
 git check-ignore .env
-git diff --cached --stat
-git diff --cached --name-only
+git diff --name-status origin/ui/visual-polish...HEAD
 ```
 
-Stage the source, tests, documentation, and example files required by the change. Keep populated `.env` files, caches, and generated results local. Then:
-
-```powershell
-git commit -m "Update the OASIS web application"
-git push origin HEAD:refs/heads/ui/visual-polish
-```
-
-Use `git remote get-url origin` to obtain your repository URL for cloning. Transfer actual keys privately or populate them again on the Mac; do not upload `.env` to GitHub.
+Build and verify both geographic smoke tests locally before publishing the application checkout. Keep populated `.env` files, caches, and generated run outputs local. Use `git remote get-url origin` to obtain the repository URL for cloning, and transfer credentials privately. [Regional smoke tests](docs/regional-data.md#try-the-workflows)
 
 ## 2. Prepare the Mac
 
@@ -63,7 +54,9 @@ docker compose logs --tail=100 backend frontend
 
 Open **http://127.0.0.1:5173**. The first build downloads base images, Linux packages, and Python/Node dependencies; it can take several minutes. Run it before the demonstration.
 
-The frontend image builds React and serves it through Nginx. `/api/` is proxied to FastAPI on the Compose network. The backend uses one Uvicorn worker so its in-memory cancellation controls and resident sessions stay consistent. Successful data and outputs persist in the mounted host directories; uploaded CSVs persist in `tmp/uploads/`.
+In **Settings**, test the selected model connection. Run the Kowloon City and Nanshan prompts. Inspect the source in **Data**, the named polygons in **Layers → Demand zones**, and the coverage report. Kowloon City should show 18 small TPU groups. Nanshan should show eight named census subdistricts with age 65+ counts. [Test prompts and expected outputs](docs/regional-data.md#try-the-workflows)
+
+The frontend image builds React and serves it through Nginx. `/api/` is proxied to FastAPI on the Compose network. The backend uses one Uvicorn worker so its in-memory cancellation controls and resident sessions stay consistent. Confirmed demand layers and candidate CSVs persist in `tmp/uploads/`.
 
 Docker builds for the local platform. Geospatial support comes from Python wheels and the Debian `libexpat1` runtime library. Debian also supplies native `coinor-cbc`. Both Debian package index updates and package downloads use HTTPS with retries. The backend build includes a small CBC solve and fails if that binary cannot execute. See [Docker multi-platform builds](https://docs.docker.com/build/building/multi-platform/) and [PuLP solver configuration](https://github.com/coin-or/pulp/blob/master/doc/source/guides/how_to_configure_solvers.rst).
 

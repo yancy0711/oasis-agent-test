@@ -17,7 +17,9 @@ from shapely.geometry import shape
 
 from oasis.core.cache import CACHE_DIR, PROJECT_ROOT, atomic_write_text
 from oasis.core.data import grdi, shenzhen
+from oasis.core.data.administrative import subdistricts
 from oasis.core.data.geocoding import international_boundary_candidates
+from oasis.core.data.place_names import latin_place_name
 from oasis.core.spatial.coordinates import normalize_wgs84
 
 HK_SOURCE = "Hong Kong Census and Statistics Department, 2021 Population Census"
@@ -44,6 +46,7 @@ def confirm_international_boundary(place: str, row: dict) -> None:
         "geometry": polygon.__geo_interface__,
         "source_url": f"https://www.openstreetmap.org/{row['osm_type']}/{row['osm_id']}",
         "country_code": row["address"]["country_code"],
+        "label": international_place_label(row),
     }))
 
 
@@ -53,16 +56,27 @@ def _worldpop_data(place: str) -> tuple[dict, gpd.GeoDataFrame, gpd.GeoDataFrame
         raise ValueError("Confirm an administrative boundary before loading regional population.")
     record = json.loads(confirmed.read_text(encoding="utf-8"))
     boundary = gpd.GeoDataFrame(geometry=[shape(record["geometry"])], crs=4326)
-    metric = boundary.estimate_utm_crs()
-    west, south, east, north = boundary.to_crs(metric).total_bounds
-    grid_m = max(1000, ceil(max(east - west, north - south) / 8000) * 1000)
+    mainland = record["country_code"] == "cn"
+    if mainland:
+        relation = re.fullmatch(r"https://www\.openstreetmap\.org/relation/(\d+)", record["source_url"])
+        if not relation:
+            raise ValueError("Choose a mainland district with an OSM administrative relation or upload demand polygons in Data.")
+        unit_key, unit_notes = "osm_subdistricts_v1", "OpenStreetMap level-8 subdistrict polygons inside the confirmed area."
+    else:
+        metric = boundary.estimate_utm_crs()
+        west, south, east, north = boundary.to_crs(metric).total_bounds
+        grid_m = max(1000, ceil(max(east - west, north - south) / 8000) * 1000)
+        unit_key, unit_notes = str(grid_m), f"{grid_m / 1000:g} km grid clipped to the study boundary."
     geometry_key = hashlib.sha256(boundary.geometry.iat[0].wkb).hexdigest()[:12]
-    path = confirmed.with_name(f"{confirmed.stem}_{geometry_key}_worldpop_r2025a_{shenzhen.YEAR}_{grid_m}.geojson")
+    path = confirmed.with_name(f"{confirmed.stem}_{geometry_key}_worldpop_r2025a_{shenzhen.YEAR}_{unit_key}.geojson")
     with _WORLDPOP_LOCK:
         if path.is_file():
             zones = gpd.GeoDataFrame.from_features(json.loads(path.read_text(encoding="utf-8")), crs=4326)
         else:
-            zones = shenzhen._zones(boundary.geometry.iat[0], grid_m, crs=metric).clip(boundary, keep_geom_type=True)
+            if mainland:
+                zones = subdistricts(int(relation[1]), boundary.geometry.iat[0], confirmed.parent)
+            else:
+                zones = shenzhen._zones(boundary.geometry.iat[0], grid_m, crs=metric).clip(boundary, keep_geom_type=True)
             totals, older = [], []
             for start in range(0, len(zones), 20):
                 batch_totals, batch_older = shenzhen._population(zones.iloc[start:start + 20])
@@ -75,9 +89,9 @@ def _worldpop_data(place: str) -> tuple[dict, gpd.GeoDataFrame, gpd.GeoDataFrame
             atomic_write_text(path, zones.to_json(drop_id=True))
     zones["elderly_population"] = zones["elderly_population"].astype(float)
     metadata = {"source": shenzhen.SOURCE, "source_url": shenzhen.SOURCE_URL, "year": shenzhen.YEAR,
-                "notes": f"{record['source_url']}; {grid_m / 1000:g} km grid clipped to the study boundary. "
-                         "WorldPop estimated population and age 65+, where available.",
-                "timezone": "Asia/Shanghai" if record["country_code"] == "cn" else "UTC"}
+                "notes": f"{record['source_url']}; {unit_notes} "
+                         "WorldPop estimates population and age 65+ where available. Coverage applies to modeled units.",
+                "timezone": "Asia/Shanghai" if mainland else "UTC"}
     return metadata, boundary, zones
 
 _DISTRICTS = {
@@ -126,6 +140,32 @@ def regional_place(value: str) -> str | None:
     return None
 
 
+def international_place_label(row: dict) -> str:
+    names = row.get("namedetails") or {}
+    mainland = row.get("address", {}).get("country_code") == "cn"
+    local = ((names.get("name:zh-Hans") if mainland else None)
+             or names.get("name") or row.get("name") or row["display_name"])
+    latin = latin_place_name(local, names.get("name:en"), names.get("name:zh-Latn"), mandarin=mainland)
+    return f"{local} · {latin}" if latin else row["display_name"]
+
+
+def regional_place_label(place: str) -> str:
+    known = {shenzhen.NAME: "深圳市南山区", "Hong Kong": "香港"}
+    if local := known.get(place):
+        return f"{local} · {place}"
+    district, _, suffix = place.partition(", ")
+    if suffix == "Hong Kong" and district in _DISTRICTS:
+        return f"{_DISTRICTS[district][0]} · {place}"
+    path = _confirmed_path(place)
+    if path.is_file():
+        record = json.loads(path.read_text(encoding="utf-8"))
+        if label := record.get("label"):
+            return label
+        if latin := latin_place_name(place, mandarin=record.get("country_code") == "cn"):
+            return f"{place} · {latin}"
+    return place
+
+
 def socioeconomic_indicator(place: str) -> str | None:
     if hong_kong_place(place):
         return HK_INCOME_FIELD
@@ -147,7 +187,7 @@ def socioeconomic_metadata(field: str) -> dict:
 def automatic_data(place: str) -> tuple[dict, gpd.GeoDataFrame, gpd.GeoDataFrame]:
     if place == shenzhen.NAME:
         boundary, zones = shenzhen.nanshan_data()
-        return {"source": shenzhen.SOURCE, "source_url": shenzhen.SOURCE_URL, "year": shenzhen.YEAR,
+        return {"source": shenzhen.CENSUS_SOURCE, "source_url": shenzhen.CENSUS_URL, "year": shenzhen.CENSUS_YEAR,
                 "notes": shenzhen.NOTES, "timezone": "Asia/Shanghai"}, boundary, zones
     if hong_kong_place(place):
         boundary, zones = hong_kong_data(place)
@@ -279,12 +319,7 @@ def validate_regional_upload(place: str, areas: gpd.GeoDataFrame) -> None:
             raise ValueError("One or more demand zone representative points fall outside the named Hong Kong study area.")
 
 
-def parse_demand_upload(content: bytes, fields: dict[str, str], epsg: int,
-                        coordinate_system: str = "epsg") -> gpd.GeoDataFrame:
-    """Validate mapped polygons and counts, retaining only the fields used by the model."""
-    mapped = [column for column in fields.values() if column]
-    if not fields.get("id") or not fields.get("population") or len(set(mapped)) != len(mapped):
-        raise ValueError("Map the zone ID, total population and optional age 65+ to distinct fields.")
+def _demand_features(content: bytes) -> list:
     try:
         data = json.loads(content.decode("utf-8-sig"))
     except (UnicodeDecodeError, ValueError):
@@ -294,8 +329,31 @@ def parse_demand_upload(content: bytes, fields: dict[str, str], epsg: int,
     features = data.get("features")
     if not isinstance(features, list) or not 1 <= len(features) <= 5000:
         raise ValueError("Upload between 1 and 5,000 demand polygons.")
+    return features
+
+
+def reproject_demand_preview(content: bytes, epsg: int, coordinate_system: str) -> dict:
+    """Reproject uploaded polygons for inspection before demographic field mapping."""
+    from pyproj.exceptions import ProjError
+
+    try:
+        areas = gpd.GeoDataFrame.from_features(_demand_features(content))[["geometry"]]
+        if not areas.geom_type.isin(["Polygon", "MultiPolygon"]).all():
+            raise ValueError("Choose polygon demand features.")
+        frame = normalize_wgs84(areas, coordinate_system, epsg)
+        return json.loads(frame.to_json(drop_id=True))
+    except (KeyError, TypeError, AttributeError, ProjError) as exc:
+        raise ValueError("Could not preview the demand polygon coordinates.") from exc
+
+
+def parse_demand_upload(content: bytes, fields: dict[str, str], epsg: int,
+                        coordinate_system: str = "epsg") -> gpd.GeoDataFrame:
+    """Validate mapped polygons and counts, retaining only the fields used by the model."""
+    mapped = [column for column in fields.values() if column]
+    if not fields.get("id") or not fields.get("population") or len(set(mapped)) != len(mapped):
+        raise ValueError("Map the zone ID, total population and optional age 65+ to distinct fields.")
     rows = []
-    for index, feature in enumerate(features, 1):
+    for index, feature in enumerate(_demand_features(content), 1):
         try:
             props = feature["properties"]
             unit = str(props[fields["id"]]).strip() if props[fields["id"]] is not None else ""
@@ -310,7 +368,14 @@ def parse_demand_upload(content: bytes, fields: dict[str, str], epsg: int,
             raise ValueError(f"Feature {index} has a 65+ count outside 0 to total population.")
         if geom.geom_type not in {"Polygon", "MultiPolygon"} or geom.is_empty:
             raise ValueError(f"Feature {index} must be a valid Polygon or MultiPolygon.")
-        rows.append({"GEOID": unit, "total_population": population, "elderly_population": elderly, "geometry": geom})
+        row = {"GEOID": unit, "total_population": population, "elderly_population": elderly, "geometry": geom}
+        if isinstance(props.get("zone_name"), str):
+            row["zone_name"] = props["zone_name"]
+            for column in ("zone_name_latin", "name:en"):
+                if isinstance(props.get(column), str) and props[column].strip():
+                    row["zone_name_latin"] = props[column]
+                    break
+        rows.append(row)
     frame = normalize_wgs84(gpd.GeoDataFrame(rows), coordinate_system, epsg)
     if frame["GEOID"].duplicated().any() or frame["total_population"].sum() <= 0:
         raise ValueError("Polygon IDs must be unique and the total population must be positive.")

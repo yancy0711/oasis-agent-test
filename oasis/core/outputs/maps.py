@@ -9,6 +9,7 @@ import geopandas as gpd
 import pandas as pd
 
 from oasis.contracts.domain import SiteSolution, TaskSpec
+from oasis.core.data.place_names import latin_place_name
 from oasis.core.spatial.alignment import ensure_crs
 
 
@@ -46,6 +47,12 @@ def _tract_properties(row: pd.Series, indicator: str) -> dict[str, Any]:
         "layer_kind": "tract",
         "GEOID": str(row.get("GEOID", "")),
     }
+    if isinstance(zone_name := row.get("zone_name"), str):
+        properties["zone_name"] = zone_name
+        if latin := latin_place_name(zone_name, row.get("zone_name_latin"), mandarin=(
+            str(row.get("GEOID", "")).startswith("osm-relation-")
+        )):
+            properties["zone_name_latin"] = latin
     specs = (
         ("total_population", "population", 0, 1),
         ("elderly_ratio", "elderly_pct", 1, 100),

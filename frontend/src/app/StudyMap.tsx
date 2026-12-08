@@ -12,14 +12,14 @@ import { useWorkspacePreferences } from "./WorkspacePreferences";
 
 const EMPTY: FeatureCollection = { type: "FeatureCollection", features: [] };
 
-export function StudyMap({ inputLayers, uploadedRun, place }: {
-  inputLayers: StudyInputLayers; uploadedRun?: boolean; place?: string | null;
+export function StudyMap({ inputLayers, uploadedRun }: {
+  inputLayers: StudyInputLayers; uploadedRun?: boolean;
 }) {
   const style = useBasemapStyle();
   const container = useRef<HTMLDivElement>(null);
   const mapRef = useRef<maplibregl.Map | null>(null);
   const [ready, setReady] = useState(false);
-  const lastFit = useRef<string | null>(null);
+  const lastFit = useRef<FeatureCollection | null>(null);
   const [layersOpen, setLayersOpen] = useState(true);
   const [heatField, setHeatField] = useState<"utci_c" | "lst_exposure_c">("utci_c");
   const visibility = useAppStore((state) => state.studyLayerVisibility);
@@ -107,20 +107,21 @@ export function StudyMap({ inputLayers, uploadedRun, place }: {
   useEffect(() => {
     const map = mapRef.current;
     const areas = hasBoundary ? boundary : tract;
-    const fitKey = `${place ?? ""}:${hasBoundary ? "boundary" : "demand"}`;
-    if (!ready || !map || !areas?.features.length || lastFit.current === fitKey) return;
+    if (!ready || !map || !areas?.features.length || lastFit.current === areas) return;
     const bounds = new maplibregl.LngLatBounds();
     for (const { geometry } of areas.features) {
       if (!geometry || !["Polygon", "MultiPolygon"].includes(geometry.type)) continue;
       const polygon = geometry as Polygon | MultiPolygon;
       const rings = polygon.type === "Polygon" ? polygon.coordinates : polygon.coordinates.flat();
-      for (const ring of rings) for (const [longitude, latitude] of ring) bounds.extend([longitude, latitude]);
+      for (const ring of rings) for (const [longitude, latitude] of ring) {
+        if (Number.isFinite(longitude) && Number.isFinite(latitude) && Math.abs(latitude) <= 90) bounds.extend([longitude, latitude]);
+      }
     }
     if (!bounds.isEmpty()) {
-      lastFit.current = fitKey;
+      lastFit.current = areas;
       map.fitBounds(bounds, { padding: 58, maxZoom: 15, duration: 350 });
     }
-  }, [boundary, hasBoundary, place, ready, tract]);
+  }, [boundary, hasBoundary, ready, tract]);
   useEffect(() => {
     const map = mapRef.current;
     if (!ready || !map?.getLayer(MAP_LAYER_IDS.tracts)) return;

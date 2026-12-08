@@ -166,7 +166,7 @@ def create_app(service: OasisService | None = None) -> FastAPI:
         try:
             return app.state.service.regional_data(place_name)
         except (requests.RequestException, OSError, ValueError) as exc:
-            raise HTTPException(422, f"Could not load regional census data. {exc}") from exc
+            raise HTTPException(422, f"Could not load regional demand data. {exc}") from exc
 
     @router.get("/regional-data/download")
     def download_regional_data(place_name: str, layer: Literal["demand", "boundary"] = "demand") -> Response:
@@ -176,6 +176,40 @@ def create_app(service: OasisService | None = None) -> FastAPI:
             raise HTTPException(422, f"Could not load the regional {layer} layer. {exc}") from exc
         return Response(body, media_type="application/geo+json",
                         headers={"Content-Disposition": f'attachment; filename="regional-{layer}.geojson"'})
+
+    @router.post("/uploads/demand/shapefile")
+    async def read_demand_shapefile(files: list[UploadFile] = File(...)) -> dict:
+        from oasis.core.data.shapefile_upload import shapefile_geojson
+
+        if len(files) > 5:
+            raise HTTPException(422, "Choose one Shapefile ZIP or up to five matching components.")
+        parts = []
+        limit = 20 * 1024 * 1024
+        for file in files:
+            content = await file.read(limit + 1)
+            limit -= len(content)
+            if limit < 0:
+                raise HTTPException(413, "Demand files must total 20 MiB or less.")
+            parts.append((file.filename or "", content))
+        try:
+            return await run_in_threadpool(shapefile_geojson, parts)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @router.post("/uploads/demand/preview")
+    async def preview_demand(
+        file: UploadFile = File(...), epsg: int = Form(4326, gt=0),
+        coordinate_system: Literal["epsg", "gcj02"] = Form("epsg"),
+    ) -> dict:
+        from oasis.core.data.regional import reproject_demand_preview
+
+        content = await file.read(20 * 1024 * 1024 + 1)
+        if len(content) > 20 * 1024 * 1024:
+            raise HTTPException(413, "Demand GeoJSON must be 20 MiB or smaller.")
+        try:
+            return await run_in_threadpool(reproject_demand_preview, content, epsg, coordinate_system)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
 
     @router.post("/uploads/demand")
     async def upload_demand(

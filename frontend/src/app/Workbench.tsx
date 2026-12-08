@@ -6,6 +6,7 @@ import { WorkspaceIcon } from "./WorkspaceIcon";
 import { PaneDivider } from "./PaneDivider";
 import { useWorkspacePreferences } from "./WorkspacePreferences";
 import type { StudyInputLayers } from "../api/models";
+import { demandFileAccept } from "../features/task/RegionalData";
 
 const StudyMap = lazy(() => import("./StudyMap").then((module) => ({ default: module.StudyMap })));
 const tabs = [
@@ -25,7 +26,7 @@ export function Workbench({ activeTab, onTabChange, setup, chat, settings, uploa
   settings: ReactNode;
   upload: ReactNode;
   onUpload: (file: File) => void;
-  onDemandDrop: (file: File) => void;
+  onDemandDrop: (files: File[]) => void;
   uploadPending: boolean;
   resident: ReactNode;
   place?: string;
@@ -54,7 +55,7 @@ export function Workbench({ activeTab, onTabChange, setup, chat, settings, uploa
   const [dropMessage, setDropMessage] = useState("");
   const dragDepth = useRef(0);
   const tabList = useRef<HTMLDivElement>(null);
-  const uploadArea = useRef<HTMLDivElement>(null);
+  const filePicker = useRef<HTMLInputElement>(null);
   const inspector = useRef<HTMLElement>(null);
   const inspectorBody = useRef<HTMLDivElement>(null);
   const assistant = useRef<HTMLElement>(null);
@@ -87,7 +88,8 @@ export function Workbench({ activeTab, onTabChange, setup, chat, settings, uploa
   const leftWidth = Math.round(leftMin + (leftTarget - leftMin) * ratio);
   const rightWidth = Math.round(rightMin + (rightTarget - rightMin) * ratio);
   const layoutStyle = { "--inspector-width": `${leftWidth}px`, "--chat-width": `${rightWidth}px` } as CSSProperties;
-  const area = confirmed?.canonical_name || place;
+  const area = confirmed && /^(hk|sz|worldpop):/.test(confirmed.candidate_id)
+    ? confirmed.label : confirmed?.canonical_name || place;
   const showDemandPreview = Boolean(previewDraft && (activeTab === "Data" || activeTab === "Setup"));
   const utciStatus = connection === "unavailable" ? "ERA5-HEAT status unavailable"
     : connection === "connecting" ? "Checking ERA5-HEAT configuration"
@@ -106,7 +108,7 @@ export function Workbench({ activeTab, onTabChange, setup, chat, settings, uploa
   function showUpload() {
     setInspectorOpen(true);
     onTabChange("Data");
-    requestAnimationFrame(() => uploadArea.current?.querySelector("input")?.focus());
+    filePicker.current?.click();
   }
 
   function openAssistant() {
@@ -114,23 +116,28 @@ export function Workbench({ activeTab, onTabChange, setup, chat, settings, uploa
     requestAnimationFrame(() => assistant.current?.querySelector("textarea")?.focus());
   }
 
+  function acceptFiles(files: File[]) {
+    if (uploadPending || !files.length) return;
+    setInspectorOpen(true);
+    onTabChange("Data");
+    const single = files.length === 1 ? files[0] : undefined;
+    setDropMessage("");
+    if (single && /\.csv$/i.test(single.name)) {
+      onUpload(single);
+    } else if ((single && /\.(geojson|json|zip)$/i.test(single.name)) ||
+               (files.some((file) => /\.shp$/i.test(file.name)) && files.every((file) => /\.(shp|shx|dbf|prj|cpg)$/i.test(file.name)))) {
+      onDemandDrop(files);
+    } else {
+      setDropMessage("Choose a candidate CSV, a demand GeoJSON, or one Shapefile ZIP or component set.");
+    }
+  }
+
   function acceptFileDrop(event: DragEvent) {
-    if (!event.dataTransfer.types.includes("Files")) return;
+    if (!event.dataTransfer.files.length && !event.dataTransfer.types.includes("Files")) return;
     event.preventDefault();
     dragDepth.current = 0;
     setDragging(false);
-    if (uploadPending) return;
-    setInspectorOpen(true);
-    onTabChange("Data");
-    const files = event.dataTransfer.files;
-    const file = files[0];
-    if (files.length !== 1 || !/\.(csv|geojson)$/i.test(file.name)) {
-      setDropMessage("Drop one candidate CSV or demand GeoJSON file.");
-      return;
-    }
-    setDropMessage("");
-    if (/\.geojson$/i.test(file.name)) onDemandDrop(file);
-    else onUpload(file);
+    acceptFiles(Array.from(event.dataTransfer.files));
   }
 
   const fileDropEvents = {
@@ -196,10 +203,12 @@ export function Workbench({ activeTab, onTabChange, setup, chat, settings, uploa
               <div><strong>{area || t("Study area")}</strong><p>{t(confirmed ? "Confirmed boundary" : area ? "Boundary needs confirmation" : "Choose an area with a prompt")}</p></div>
               {confirmed && <span className="workbench-confirmed" title={t("Confirmed")}><WorkspaceIcon name="check" /><span className="workbench-visually-hidden">{t("Confirmed")}</span></span>}
             </div>
-            <div className="workbench-upload-area" ref={uploadArea} onChangeCapture={() => setDropMessage("")} {...fileDropEvents}>{upload}{dropMessage && <p className="error" role="alert">{t(dropMessage)}</p>}</div>
+            <input type="file" hidden multiple ref={filePicker} accept={`.csv,${demandFileAccept}`}
+              onChange={(event) => { acceptFiles(Array.from(event.currentTarget.files ?? [])); event.currentTarget.value = ""; }} />
+            <div className="workbench-upload-area" onChangeCapture={() => setDropMessage("")} {...fileDropEvents}>{upload}{dropMessage && <p className="error" role="alert">{t(dropMessage)}</p>}</div>
             <div className="workbench-data-heading"><h3>{t("Input layers")}</h3><span>{t("Sources used at run time")}</span></div>
             <ul className="workbench-layer-list">
-              <li><span className="workbench-layer-icon"><WorkspaceIcon name="people" /></span><div><strong>{t("Population & vulnerability")}</strong>{populationLayer ?? <small>{t("US Census, Hong Kong Census, or uploaded demand")}</small>}</div></li>
+              <li><span className="workbench-layer-icon"><WorkspaceIcon name="people" /></span><div><strong>{t("Population & vulnerability")}</strong>{populationLayer ?? <small>{t("Census, regional sources, or uploaded demand")}</small>}</div></li>
               <li><span className="workbench-layer-icon workbench-layer-icon--heat"><WorkspaceIcon name="thermometer" /></span><div><strong>{t("Heat exposure")}</strong><small>{t("ERA5-HEAT UTCI and Landsat LST")}</small></div></li>
               <li><span className="workbench-layer-icon"><WorkspaceIcon name="pin" /></span><div><strong>{t("Candidate facilities")}</strong><small>{t("Configured sources or uploaded CSV")}</small></div></li>
               <li><span className="workbench-layer-icon"><WorkspaceIcon name="map" /></span><div><strong>{t("Travel times")}</strong><small>{t("From the confirmed routing mode")}</small></div></li>
@@ -235,14 +244,14 @@ export function Workbench({ activeTab, onTabChange, setup, chat, settings, uploa
           <div className="workbench-map" {...fileDropEvents}>
             <div className="workbench-map-slot" ref={setMapSlot} hidden={showDemandPreview} />
             {(!hasResultMap || showDemandPreview) && <div className="study-map">
-              <Suspense fallback={null}><StudyMap inputLayers={inputLayers} uploadedRun={uploadedRun} place={area} /></Suspense>
+              <Suspense fallback={null}><StudyMap inputLayers={inputLayers} uploadedRun={uploadedRun} /></Suspense>
               <div className="study-map__note">
                 <span className="workbench-layer-icon"><WorkspaceIcon name="map" /></span>
                 <div><strong>{area || t("No study area selected")}</strong><p>{t(area ? "Run the confirmed task to load analysis layers." : "Start with a city or county in the assistant.")}</p></div>
                 {!area && <button type="button" onClick={openAssistant}>{t("Ask")}</button>}
               </div>
             </div>}
-            {dragging && <div className="workbench-drop-overlay">{t(uploadPending ? "Uploading candidate CSV" : "Drop a candidate CSV or demand GeoJSON")}<WorkspaceIcon name="upload" /></div>}
+            {dragging && <div className="workbench-drop-overlay">{t(uploadPending ? "Uploading candidate CSV" : "Drop a candidate CSV, GeoJSON or Shapefile")}<WorkspaceIcon name="upload" /></div>}
           </div>
         </>}
       </main>

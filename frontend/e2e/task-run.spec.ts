@@ -149,9 +149,15 @@ test("regional workflow fits the narrow workspace, accepts map drops, and keeps 
   await expect.poll(() => hkChecks).toBe(1);
   const run = page.getByRole("button", { name: "Run confirmed agent" });
   await expect(run).toBeDisabled();
-  await expect(page.getByRole("tabpanel", { name: "Setup" }).getByText("Checking regional population and boundaries…")).toBeVisible();
+  const loadingDemand = page.getByRole("tabpanel", { name: "Setup" }).getByRole("status").filter({ hasText: "Loading demand area" });
+  await expect(loadingDemand.locator(".animated-ellipsis")).toBeVisible();
+  await page.getByRole("tab", { name: "Data", exact: true }).click();
+  await expect(page.getByRole("tabpanel", { name: "Data" }).getByRole("status").filter({ hasText: "Loading demand area" })
+    .locator(".animated-ellipsis")).toBeVisible();
   releasePopulation();
+  await page.getByRole("tab", { name: "Setup", exact: true }).click();
   await expect(run).toBeEnabled();
+  await expect(loadingDemand).toHaveCount(0);
   await page.getByRole("tab", { name: "Data", exact: true }).click();
   await expect(page.getByText("Automatic population layer ready. This layer will be used for the run.")).toBeVisible();
   await expect(page.getByText(/Low-income households.*18\/18/)).toBeVisible();
@@ -163,7 +169,10 @@ test("regional workflow fits the narrow workspace, accepts map drops, and keeps 
     return payload;
   }, uploadText);
   await page.locator(".workbench-map").dispatchEvent("drop", { dataTransfer: drag });
-  await page.getByRole("button", { name: "Confirm and use uploaded demand" }).click();
+  await expect(page.getByRole("checkbox", { name: "Demand zones (6)" })).toBeChecked();
+  await page.getByRole("button", { name: "Confirm data and open Setup" }).click();
+  await expect(page.getByRole("tab", { name: "Setup", exact: true })).toHaveAttribute("aria-selected", "true");
+  await expect(run).toBeEnabled();
   await expect(page.getByRole("checkbox", { name: "Demand zones (6)" })).toBeChecked();
   await expect(page.getByRole("checkbox", { name: "Study boundary", exact: true })).toBeChecked();
 

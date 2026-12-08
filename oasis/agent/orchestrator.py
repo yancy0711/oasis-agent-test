@@ -561,6 +561,18 @@ class LLMClient:
             )
         detail = str(exc)
         lowered = detail.lower()
+        if getattr(exc, "status_code", None) == 403:
+            body = getattr(exc, "body", None)
+            error = body.get("error", body) if isinstance(body, dict) else {}
+            metadata = error.get("metadata") if isinstance(error, dict) else None
+            step = metadata.get("failed_routing_step", "") if isinstance(metadata, dict) else ""
+            if ("this model is not available in your region" in lowered
+                    or str(step).casefold() == "gate endpoints with geo restrictions"):
+                return (
+                    "The model provider blocked this model for the OASIS backend's network region "
+                    "(HTTP 403). In Model settings, select a model available to your account and "
+                    "region, or a configured local model, then test the connection and resubmit."
+                )
         if "user location is not supported for the api use" in lowered:
             return (
                 "Gemini rejected the request because the OASIS backend's network location is not "

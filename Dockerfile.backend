@@ -12,7 +12,25 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir --retries 4 --timeout 60 -r requirements.txt
 COPY . .
 RUN mkdir -p data/cache outputs_run tmp/uploads
-# Verify the native CBC solver and geospatial wheel imports on the build platform.
-RUN python -c "from time import monotonic; import pulp, pyogrio, rasterio; from oasis.core.optimization.cbc import solve_bounded_cbc; p=pulp.LpProblem('smoke'); x=pulp.LpVariable('x', cat='Binary'); p+=x; p+=x>=1; assert solve_bounded_cbc(p, monotonic()+10)=='Optimal'; assert x.value()==1"
+# Verify the native solver and geospatial and regional-name dependencies.
+RUN python - <<'PY'
+from time import monotonic
+
+import pulp
+import pyogrio
+import rasterio
+
+from oasis.core.data.place_names import latin_place_name
+from oasis.core.optimization.cbc import solve_bounded_cbc
+
+problem = pulp.LpProblem("smoke")
+site = pulp.LpVariable("site", cat="Binary")
+problem += site
+problem += site >= 1
+assert solve_bounded_cbc(problem, monotonic() + 10) == "Optimal"
+assert site.value() == 1
+assert latin_place_name("南山", mandarin=True) == "Nan Shan"
+assert latin_place_name("Москва") == "Moskva"
+PY
 EXPOSE 8000
 CMD ["uvicorn", "api.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]

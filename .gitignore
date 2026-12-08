@@ -34,10 +34,23 @@ venv/
 /tmp/
 
 # Local notes
+/AGENTS.md
 /DEVELOPMENT.md
+/PIPELINE.md
 /PROJECT_STRUCTURE.md
 /REQUEST_FLOW.md
+/UI_CHANGES.md
+/frontend/docs/workbench/
 /docs/presentation-prep/
+/docs/sf-heat-pilot.md
+
+# Research work and drafts
+/experiments/
+/docs/research/
+/docs/paper/
+/docs/specs/
+/cli/download_sf_utci.py
+/progress.py
 
 # Operating system files
 .DS_Store

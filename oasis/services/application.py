@@ -487,8 +487,9 @@ class OasisService:
             kind = "district" if regional_name != "Hong Kong" else "territory"
             prefix = ("hk" if regional.hong_kong_place(regional_name)
                       else "sz" if regional_name == regional.shenzhen.NAME else "worldpop")
+            label = regional.regional_place_label(regional_name)
             selected = {"candidate_id": f"{prefix}:{resolution_id}", "canonical_name": regional_name,
-                        "display_name": regional_name, "place_type": kind, "label": regional_name}
+                        "display_name": label, "place_type": kind, "label": label}
             with self.lock:
                 self.resolutions[resolution_id] = {"query": place_name, "regional_candidate": selected}
             return {"resolution_id": resolution_id, "query": place_name, "ambiguous": False,
@@ -515,12 +516,13 @@ class OasisService:
         if not rows:
             raise ValueError(f"No automatic study boundary is available for '{place_name}'.")
         resolution_id = uuid4().hex
-        candidates = [
-            {"candidate_id": f"worldpop:{index}", "canonical_name": row["display_name"],
-             "display_name": row["display_name"], "place_type": row.get("addresstype", "district"),
-             "label": row["display_name"]}
-            for index, row in enumerate(rows)
-        ]
+        candidates = []
+        for index, row in enumerate(rows):
+            canonical = row["display_name"]
+            label = regional.international_place_label(row)
+            candidates.append({"candidate_id": f"worldpop:{index}", "canonical_name": canonical,
+                               "display_name": label,
+                               "place_type": row.get("addresstype", "district"), "label": label})
         with self.lock:
             self.resolutions[resolution_id] = {"query": place_name, "regional_rows": {
                 candidate["candidate_id"]: (candidate, row) for candidate, row in zip(candidates, rows, strict=True)
@@ -668,8 +670,8 @@ class OasisService:
                       fields: dict[str, str], epsg: int, year: int | None,
                       coordinate_system: str = "epsg") -> dict:
         place_name = place_name.strip()
-        if not place_name or Path(filename).suffix.lower() != ".geojson":
-            raise ValueError("A study area name and a .geojson file are required.")
+        if not place_name or Path(filename).suffix.lower() not in {".geojson", ".json"}:
+            raise ValueError("A study area name and a GeoJSON file are required.")
         place_name = regional.regional_place(place_name) or place_name
         try:
             areas = regional.parse_demand_upload(content, fields, epsg, coordinate_system)

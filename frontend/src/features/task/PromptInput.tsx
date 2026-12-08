@@ -205,7 +205,7 @@ export function PromptInput({ pending, onSubmit, onCancel, onUseLocation, audien
           placeholder={placeholder}
         />
         {history.length > 0 && <span id="prompt-history-help" className="workbench-visually-hidden">{t("Press ↑ on the first line to recall earlier prompts. Press ↓ to return.")}</span>}
-        {onShowUpload && audience === "research" && <button className="workbench-icon-button composer-upload" type="button" onClick={onShowUpload} aria-label={t("Upload candidate CSV")} title={t("Upload candidate CSV")}><WorkspaceIcon name="upload" /></button>}
+        {onShowUpload && audience === "research" && <button className="workbench-icon-button composer-upload" type="button" onClick={onShowUpload} aria-label={t("Choose local data files")} title={t("Choose local data files")}><WorkspaceIcon name="upload" /></button>}
         {canFillExample && <small id="prompt-example-help" className="prompt-example-help">{t("Tab to use example")}</small>}
         <button type="submit" disabled={pending || !prompt.trim()}>
           {pending ? <LoadingText>{t("Analyzing")}</LoadingText> : <>{t("Analyze request")} <WorkspaceIcon name="send" /></>}

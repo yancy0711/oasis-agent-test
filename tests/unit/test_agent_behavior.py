@@ -427,6 +427,33 @@ def test_rate_limit_stops_json_fallback_and_preserves_provider_wait(source, head
         assert "does not by itself mean your balance is exhausted" in message
 
 
+def test_openrouter_region_failure_stops_before_json_compatibility_retries():
+    import httpx
+    from openai import OpenAI
+
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        return httpx.Response(403, json={"error": {
+            "message": "This model is not available in your region.",
+            "code": 403,
+            "metadata": {"failed_routing_step": "Gate Endpoints with Geo Restrictions"},
+        }})
+
+    client = LLMClient.__new__(LLMClient)
+    client.cfg = {"provider": "openrouter", "model": "vendor/model"}
+    with OpenAI(api_key="test-only", max_retries=0,
+                http_client=httpx.Client(transport=httpx.MockTransport(respond))) as sdk:
+        client.client = sdk
+        with pytest.raises(RuntimeError, match="backend's network region") as caught:
+            client.structured("Parse.", "Review Kowloon City.", schema=TaskSpec.model_json_schema())
+
+    assert len(calls) == 1
+    assert "HTTP 403" in str(caught.value)
+    assert "compatibility attempts" not in str(caught.value)
+
+
 def test_gemini_region_failure_stops_before_json_compatibility_retries():
     calls = []
 

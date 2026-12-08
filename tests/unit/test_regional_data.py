@@ -15,7 +15,7 @@ from shapely.geometry import box
 from api.main import create_app
 from oasis.agent.context import Context
 from oasis.contracts.domain import Provenance, TaskSpec, ValueWeights
-from oasis.core.data import grdi, regional, shenzhen
+from oasis.core.data import administrative, grdi, regional, shenzhen
 from oasis.core.spatial.coordinates import gcj02_to_wgs84
 from oasis.services import workflow
 from oasis.services.application import OasisService
@@ -170,16 +170,34 @@ def test_mainland_grdi_partial_observations_reach_the_siting_solver(monkeypatch,
     assert "median observed value in 1 zone." in content
 
 
-def test_international_boundary_uses_worldpop_without_a_city_registry(monkeypatch, tmp_path):
+def osm_subdistrict(relation, polygon, name):
+    return {"type": "relation", "id": relation,
+            "tags": {"boundary": "administrative", "admin_level": "8", "name": name},
+            "members": [{"type": "way", "role": "outer", "geometry": [
+                {"lon": x, "lat": y} for x, y in polygon.exterior.coords]}]}
+
+
+def test_confirmed_mainland_boundary_loads_subdistricts_without_a_city_registry(monkeypatch, tmp_path):
     query = "Gulou District, Nanjing, China"
     canonical = "Gulou District, Nanjing City, Jiangsu, China"
     polygon = box(118.72, 32.04, 118.78, 32.11)
     row = {"display_name": canonical, "geojson": polygon.__geo_interface__, "osm_type": "relation",
+           "namedetails": {"name": "鼓楼区", "name:en": "Gulou District"},
            "osm_id": 2139790, "address": {"country_code": "cn"}, "addresstype": "city"}
     monkeypatch.setattr(regional, "CACHE_DIR", tmp_path)
     monkeypatch.setattr("oasis.services.application.select_place_candidate",
                         lambda name: pytest.fail(f"Explicit China query used the US geocoder: {name}"))
     monkeypatch.setattr(regional, "international_boundary_candidates", lambda name: [row] if name == query else [])
+    elements = [osm_subdistrict(1, box(118.72, 32.04, 118.75, 32.11), "West subdistrict"),
+                osm_subdistrict(2, box(118.75, 32.04, 118.78, 32.11), "East subdistrict"),
+                osm_subdistrict(3, box(118.78, 32.04, 118.81, 32.11), "Neighbouring subdistrict")]
+    def overpass(endpoints, query, *_args, method):
+        assert 'rel(2139790)' in query and '["admin_level"="8"]' in query
+        assert method == "GET"
+        return {"elements": elements}
+
+    monkeypatch.setattr(administrative, "_fetch_payload", overpass)
+    monkeypatch.setattr(shenzhen, "_zones", lambda *_args, **_kwargs: pytest.fail("Mainland data used a grid"))
     calls = []
 
     def population(batch):
@@ -191,16 +209,20 @@ def test_international_boundary_uses_worldpop_without_a_city_registry(monkeypatc
     client = TestClient(create_app(regional_service(tmp_path)))
     resolved = client.post("/v1/places/resolve", json={"place_name": query}).json()
     assert resolved["preview_boundary"]["features"][0]["geometry"]["type"] == "Polygon"
+    assert resolved["selected"]["label"] == "鼓楼区 · Gulou District"
     assert regional.regional_place(canonical) is None
     confirmed = client.post("/v1/places/confirm", json={
         "resolution_id": resolved["resolution_id"], "candidate_id": resolved["selected"]["candidate_id"],
     }).json()
     assert confirmed["canonical_name"] == canonical
+    assert regional.regional_place_label(canonical) == "鼓楼区 · Gulou District"
     assert client.get("/v1/regional-data/download", params={"place_name": canonical, "layer": "boundary"}).is_success
     assert not calls
     data = client.get("/v1/regional-data", params={"place_name": canonical}).json()
-    assert data["units"] == data["older_units"] == sum(calls)
-    assert len(calls) >= 2 and max(calls) <= 20
+    assert data["units"] == data["older_units"] == 2 and calls == [2]
+    assert {f["properties"]["zone_name"] for f in data["geometry"]["features"]} == {
+        "West subdistrict", "East subdistrict",
+    }
     cached_calls = calls.copy()
     context = Context()
     result = workflow.resolve_study_area(context, canonical)
@@ -209,42 +231,97 @@ def test_international_boundary_uses_worldpop_without_a_city_registry(monkeypatc
     assert calls == cached_calls
 
 
-def test_nanshan_uses_batch_estimates_and_exports_demand_and_boundary(monkeypatch, tmp_path):
-    district = box(113.91, 22.52, 113.97, 22.54)
+def test_nanshan_uses_published_census_for_all_eight_subdistricts(monkeypatch, tmp_path):
+    district = box(113.91, 22.52, 113.99, 22.54)
     monkeypatch.setattr(shenzhen, "CACHE_DIR", tmp_path)
     monkeypatch.setattr(shenzhen, "_boundary", lambda: district)
+    elements = [
+        osm_subdistrict(i + 100, box(113.91 + .01*i, 22.52, 113.91 + .01*(i+1), 22.54), name)
+        for i,name in enumerate(shenzhen._CENSUS)
+    ]
+    elements[0]["tags"]["name:en"] = "Nantou Subdistrict"
+    calls = []
+    def overpass(*_args, **_options):
+        calls.append(True)
+        return {"elements": elements}
 
-    def batch(url, *, json, timeout):
-        assert url.endswith("/v3/batch") and json["include"] == "agesex"
-        assert json["year"] == 2022
-        rows = [
-            {"id": feature["id"], "total_population": 100,
-             "agesex_pyramid": [{"class": 20, "female": 47, "male": 47}] +
-             [{"class": age, "female": 1, "male": 0} for age in range(65, 91, 5)]}
-            for feature in reversed(json["features"]["features"])
-        ]
-        return type("BatchResponse", (), {
-            "raise_for_status": lambda self: None,
-            "json": lambda self: {"data_year": 2022, "features": rows},
-        })()
-
-    monkeypatch.setattr(shenzhen.requests, "post", batch)
+    monkeypatch.setattr(administrative, "_fetch_payload", overpass)
+    monkeypatch.setattr(shenzhen, "_population", lambda *_args: pytest.fail("Nanshan used WorldPop"))
     client = TestClient(create_app(regional_service(tmp_path)))
     resolved = client.post("/v1/places/resolve", json={"place_name": "深圳南山區"}).json()
     selected = resolved["selected"]
     assert selected["candidate_id"].startswith("sz:")
     assert selected["canonical_name"] == shenzhen.NAME
+    assert selected["label"] == f"深圳市南山区 · {shenzhen.NAME}"
     params = {"place_name": shenzhen.NAME}
     # The boundary is downloadable independently, before WorldPop runs.
     extent = client.get("/v1/regional-data/download", params={**params, "layer": "boundary"}).json()
     assert extent["metadata"]["source"] == "OpenStreetMap"
     assert len(extent["features"]) == 1
+    assert calls == []
     result = client.get("/v1/regional-data", params=params).json()
-    assert result["source"] == shenzhen.SOURCE and result["units"] > 1
-    assert result["older_units"] == result["units"]
+    assert result["source"] == shenzhen.CENSUS_SOURCE
+    assert result["year"] == 2020 and result["older_units"] == result["units"] == 8
+    labels = {f["properties"]["zone_name"]: f["properties"]["zone_name_latin"]
+              for f in result["geometry"]["features"]}
+    assert labels["南头街道"] == "Nantou Subdistrict"
+    assert labels["粤海街道"] == "Yue Hai Jie Dao"
     export = client.get("/v1/regional-data/download", params=params).json()
-    assert len(export["features"]) == result["units"]
-    assert export["features"][0]["properties"]["elderly_population"] == 6
+    assert len(calls) == 1 and len(export["features"]) == 8
+    sample = export["features"][0]["properties"]
+    assert sample["GEOID"] == "osm-relation-100" and sample["zone_name"] == "南头街道"
+    assert sample["total_population"] == 238956 and sample["elderly_population"] == 12218
+
+    cache = tmp_path / "regional" / f"osm_subdistricts_v1_{shenzhen.RELATION}.json"
+    cache.unlink()
+    elements.pop()
+    incomplete = client.get("/v1/regional-data", params=params)
+    assert incomplete.status_code == 422
+    assert "upload authoritative demand polygons" in incomplete.json()["detail"]
+    assert not cache.exists()
+
+
+def test_shapefile_archive_and_loose_parts_reach_demand_upload(tmp_path):
+    from io import BytesIO
+    from zipfile import ZipFile
+
+    polygon = box(116.41, 39.91, 116.42, 39.92)
+    data = gpd.GeoDataFrame({"zone_id": ["dc-1"], "zone_name": ["东华门街道"], "population": [100], "age65": [16]},
+                            geometry=[polygon], crs=4326).to_crs(3857)
+    path = tmp_path / "demands.shp"
+    data.to_file(path, encoding="UTF-8")
+    parts = sorted(tmp_path.glob("demands.*"))
+    archive = BytesIO()
+    with ZipFile(archive, "w") as zipped:
+        for part in parts:
+            zipped.writestr(f"nested/{part.name}", part.read_bytes())
+    client = TestClient(create_app(regional_service(tmp_path)))
+    preview = client.post("/v1/uploads/demand/preview", data={"epsg": 3857}, files={
+        "file": ("projected.geojson", data.to_json()),
+    })
+    assert preview.is_success, preview.text
+    from shapely.geometry import shape
+    projected = shape(preview.json()["features"][0]["geometry"])
+    assert projected.bounds == pytest.approx(polygon.bounds)
+    for files in (
+        [("files", ("demands.zip", archive.getvalue()))],
+        [("files", (part.name, part.read_bytes())) for part in parts],
+    ):
+        decoded = client.post("/v1/uploads/demand/shapefile", files=files)
+        assert decoded.is_success, decoded.text
+        assert decoded.json()["epsg"] == 4326
+        feature = decoded.json()["geometry"]["features"][0]
+        assert feature["properties"]["zone_name"] == "东华门街道"
+        uploaded = client.post("/v1/uploads/demand", data={
+            "place_name": "Beijing upload", "id_field": "zone_id",
+            "population_field": "population", "older_field": "age65", "epsg": 4326,
+        }, files={"file": ("demands.geojson", json.dumps(decoded.json()["geometry"]))})
+        assert uploaded.is_success, uploaded.text
+        assert uploaded.json()["units"] == 1
+        assert uploaded.json()["geometry"]["features"][0]["properties"]["zone_name"] == "东华门街道"
+
+    missing_dbf = client.post("/v1/uploads/demand/shapefile", files={"files": ("demands.shp", path.read_bytes())})
+    assert missing_dbf.status_code == 422 and ".dbf" in missing_dbf.json()["detail"]
 
 
 def test_explicit_gcj02_and_epsg_uploads_align_in_wgs84(tmp_path):

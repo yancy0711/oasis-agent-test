@@ -6,7 +6,10 @@ it("shows observed socioeconomic values in compact demand-zone popups", () => {
   expect(hongKong.textContent).toContain("Low-income HH: 18.4%");
   expect(hongKong.textContent).not.toContain("GRDI");
 
-  const mainland = popupContent({ GEOID: "102", deprivation_index: 0 }, undefined, false);
+  const mainland = popupContent({
+    GEOID: "osm-relation-102", zone_name: "粤海街道", zone_name_latin: "Yue Hai Jie Dao", deprivation_index: 0,
+  }, undefined, false);
+  expect(mainland.querySelector("strong")?.textContent).toBe("粤海街道 · Yue Hai Jie Dao");
   expect(mainland.textContent).toContain("GRDI: 0/100");
   expect(mainland.textContent).not.toContain("Low-income HH");
 
